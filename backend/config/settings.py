@@ -37,6 +37,7 @@ INSTALLED_APPS = [
     "apps.payments",
     "apps.ai_search",
     "apps.access_control",
+    "apps.dashboard",
 ]
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware", "django.contrib.sessions.middleware.SessionMiddleware",
