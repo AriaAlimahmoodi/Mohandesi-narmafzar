@@ -1,7 +1,14 @@
-from django.urls import path
+﻿from django.urls import path
 from rest_framework_simplejwt.views import TokenRefreshView
 
-from .views import RegisterView, LoginView, CurrentUserView
+from .views import (
+    RegisterView,
+    LoginView,
+    CurrentUserView,
+    AdminUserListCreateView,
+    AdminUserDetailView,
+    AdminUserStatusView,
+)
 
 
 urlpatterns = [
@@ -24,5 +31,20 @@ urlpatterns = [
         "users/me/",
         CurrentUserView.as_view(),
         name="user-me",
+    ),
+    path(
+        "admin/users/",
+        AdminUserListCreateView.as_view(),
+        name="admin-user-list-create",
+    ),
+    path(
+        "admin/users/<int:pk>/",
+        AdminUserDetailView.as_view(),
+        name="admin-user-detail",
+    ),
+    path(
+        "admin/users/<int:pk>/status/",
+        AdminUserStatusView.as_view(),
+        name="admin-user-status",
     ),
 ]
