@@ -1,8 +1,9 @@
+from django.db import transaction
 from django.urls import reverse
 from rest_framework import serializers
 
 from .models import Author, Category, Resource, ResourceFile
-from .services import register_resource
+from .services import register_resource, replace_resource_file
 
 
 class AuthorSerializer(serializers.ModelSerializer):
@@ -72,7 +73,6 @@ class ResourceSerializer(serializers.ModelSerializer):
     )
 
     files = ResourceFileSerializer(many=True, read_only=True)
-
     file = serializers.FileField(write_only=True, required=False)
 
     class Meta:
@@ -110,9 +110,9 @@ class ResourceSerializer(serializers.ModelSerializer):
         authors = validated_data.pop("authors", [])
 
         if not uploaded:
-            raise serializers.ValidationError(
-                {"file": "A resource file is required."}
-            )
+            raise serializers.ValidationError({
+                "file": "A resource file is required."
+            })
 
         resource = register_resource(
             user=self.context["request"].user,
@@ -124,8 +124,9 @@ class ResourceSerializer(serializers.ModelSerializer):
 
         return resource
 
+    @transaction.atomic
     def update(self, instance, validated_data):
-        validated_data.pop("file", None)
+        uploaded = validated_data.pop("file", None)
         authors = validated_data.pop("authors", None)
 
         for key, value in validated_data.items():
@@ -135,5 +136,12 @@ class ResourceSerializer(serializers.ModelSerializer):
 
         if authors is not None:
             instance.authors.set(authors)
+
+        if uploaded:
+            replace_resource_file(
+                resource_id=instance.pk,
+                user=self.context["request"].user,
+                uploaded_file=uploaded,
+            )
 
         return instance
