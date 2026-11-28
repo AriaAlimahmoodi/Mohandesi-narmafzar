@@ -116,13 +116,3 @@ class AISearchCitation(models.Model):
             f"- Resource {self.resource_id} "
             f"- Page {self.page_number}"
         )
-
-    class Meta:
-        ordering = ("id",)
-
-    def __str__(self):
-        return (
-            f"Search {self.search_query_id} "
-            f"- Resource {self.resource_id} "
-            f"- Page {self.page_number}"
-        )
