@@ -1,23 +1,149 @@
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, Max
 from django.utils import timezone
 from rest_framework import serializers
 
 from apps.access_control.models import AccessGrant, AccessGroupMembership
 from apps.subscriptions.models import UserSubscription
+
 from .models import Resource, ResourceFile
 from .validators import validate_resource_file, sha256
 
-@transaction.atomic
+
 def register_resource(*, user, resource_data, uploaded_file):
-    file_type=validate_resource_file(uploaded_file); fingerprint=sha256(uploaded_file)
+    file_type = validate_resource_file(uploaded_file)
+    fingerprint = sha256(uploaded_file)
+
     if ResourceFile.objects.filter(sha256=fingerprint).exists():
-        raise serializers.ValidationError({"file":"A resource with the same file content already exists."})
-    resource=Resource.objects.create(created_by=user,**resource_data)
-    ResourceFile.objects.create(resource=resource,file=uploaded_file,file_type=file_type,size_bytes=uploaded_file.size,sha256=fingerprint,version=1,is_active=True)
-    return resource
+        raise serializers.ValidationError({
+            "file": "A resource with the same file content already exists."
+        })
+
+    stored_file_name = None
+    file_storage = None
+
+    try:
+        with transaction.atomic():
+            resource = Resource.objects.create(
+                created_by=user,
+                **resource_data,
+            )
+
+            new_file = ResourceFile(
+                resource=resource,
+                file_type=file_type,
+                size_bytes=uploaded_file.size,
+                sha256=fingerprint,
+                version=1,
+                is_active=True,
+                uploaded_by=user,
+            )
+
+            new_file.file.save(
+                uploaded_file.name,
+                uploaded_file,
+                save=False,
+            )
+
+            file_storage = new_file.file.storage
+            stored_file_name = new_file.file.name
+
+            new_file.save()
+
+        return resource
+
+    except Exception as exc:
+        if stored_file_name and file_storage:
+            file_storage.delete(stored_file_name)
+
+        if "unique_resource_file_sha256" in str(exc):
+            raise serializers.ValidationError({
+                "file": "A resource with the same file content already exists."
+            }) from exc
+
+        raise
 
 
+def replace_resource_file(*, resource_id, user, uploaded_file):
+    file_type = validate_resource_file(uploaded_file)
+    fingerprint = sha256(uploaded_file)
+
+    stored_file_name = None
+    file_storage = None
+
+    try:
+        with transaction.atomic():
+            resource = (
+                Resource.objects
+                .select_for_update()
+                .filter(pk=resource_id)
+                .first()
+            )
+
+            if resource is None:
+                raise serializers.ValidationError({
+                    "resource": "Resource not found."
+                })
+
+            if ResourceFile.objects.filter(
+                sha256=fingerprint
+            ).exists():
+                raise serializers.ValidationError({
+                    "file": "A resource with the same file content already exists."
+                })
+
+            active_file = ResourceFile.objects.filter(
+                resource=resource,
+                is_active=True,
+            ).first()
+
+            latest_version = (
+                ResourceFile.objects
+                .filter(resource=resource)
+                .aggregate(max_version=Max("version"))["max_version"]
+                or 0
+            )
+
+            new_file = ResourceFile(
+                resource=resource,
+                file_type=file_type,
+                size_bytes=uploaded_file.size,
+                sha256=fingerprint,
+                version=latest_version + 1,
+                is_active=False,
+                uploaded_by=user,
+            )
+
+            new_file.file.save(
+                uploaded_file.name,
+                uploaded_file,
+                save=False,
+            )
+
+            file_storage = new_file.file.storage
+            stored_file_name = new_file.file.name
+
+            new_file.save()
+
+            if active_file:
+                active_file.is_active = False
+                active_file.save(update_fields=["is_active"])
+
+            new_file.is_active = True
+            new_file.save(update_fields=["is_active"])
+
+        return new_file
+
+    except Exception as exc:
+        if stored_file_name and file_storage:
+            file_storage.delete(stored_file_name)
+
+        if "unique_resource_file_sha256" in str(exc):
+            raise serializers.ValidationError({
+                "file": "A resource with the same file content already exists."
+            }) from exc
+
+        raise
 
 def get_accessible_resources(user):
     queryset = (
@@ -28,18 +154,14 @@ def get_accessible_resources(user):
 
     authenticated = getattr(user, "is_authenticated", False)
 
-    # Inactive accounts must never access resources,
-    # including super administrators.
     if authenticated and not user.is_active:
         return queryset.none()
 
-    # Active super administrators can see all resources.
     if authenticated and user.is_super_admin():
         return queryset
 
     queryset = queryset.filter(status=Resource.Status.PUBLISHED)
 
-    # Anonymous users can only see public metadata.
     if not authenticated:
         return queryset.filter(
             access_policy=Resource.AccessPolicy.PUBLIC
