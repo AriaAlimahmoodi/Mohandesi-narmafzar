@@ -1,11 +1,225 @@
+﻿
+from django import forms
 from django.contrib import admin
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import OuterRef, Subquery
+from rest_framework.exceptions import ValidationError as DRFValidationError
+
+from apps.document_processing.models import OCRJob
 from .models import Author, Category, Resource, ResourceFile
+from .services import replace_resource_file
+from .validators import validate_resource_file, sha256 as calculate_sha256
+
+
+class ResourceFileAdminForm(forms.ModelForm):
+    class Meta:
+        model = ResourceFile
+        fields = "__all__"
+
+    def clean_file(self):
+        uploaded_file = self.cleaned_data.get("file")
+
+        if not uploaded_file and self.instance.pk:
+            return self.instance.file
+
+        if not uploaded_file:
+            raise DjangoValidationError("A resource file is required.")
+
+        try:
+            self.validated_file_type = validate_resource_file(uploaded_file)
+        except DRFValidationError as exc:
+            raise DjangoValidationError(exc.detail)
+
+        return uploaded_file
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+
+        if "file" in self.changed_data or not instance.pk:
+            instance.file_type = self.validated_file_type
+
+        if commit:
+            instance.save()
+            self.save_m2m()
+
+        return instance
+
+
+class ResourceAdminForm(forms.ModelForm):
+    new_file = forms.FileField(
+        required=False,
+        label="Upload new file version",
+        help_text="PDF or EPUB, maximum size 250 MB.",
+    )
+
+    class Meta:
+        model = Resource
+        fields = "__all__"
+
+    def clean_new_file(self):
+        uploaded_file = self.cleaned_data.get("new_file")
+
+        if not uploaded_file:
+            return uploaded_file
+
+        try:
+            validate_resource_file(uploaded_file)
+        except DRFValidationError as exc:
+            raise DjangoValidationError(exc.detail)
+
+        file_hash = calculate_sha256(uploaded_file)
+
+        if ResourceFile.objects.filter(sha256=file_hash).exists():
+            raise DjangoValidationError(
+                "A resource with the same file content already exists."
+            )
+
+        return uploaded_file
+
+
+
+class ResourceFileTypeFilter(admin.SimpleListFilter):
+    title = "File type"
+    parameter_name = "file_type"
+
+    def lookups(self, request, model_admin):
+        return (
+            ("PDF", "PDF"),
+            ("EPUB", "EPUB"),
+        )
+
+    def queryset(self, request, queryset):
+        if not self.value():
+            return queryset
+
+        matching_resources = ResourceFile.objects.filter(
+            resource_id=OuterRef("pk"),
+            is_active=True,
+            file_type=self.value(),
+        ).values("resource_id")
+
+        return queryset.filter(
+            pk__in=Subquery(matching_resources)
+        )
+
+
+class ResourceOCRStatusFilter(admin.SimpleListFilter):
+    title = "OCR processing status"
+    parameter_name = "ocr_status"
+
+    def lookups(self, request, model_admin):
+        return (
+            ("PENDING", "Pending"),
+            ("PROCESSING", "Processing"),
+            ("COMPLETED", "Completed"),
+            ("FAILED", "Failed"),
+            ("NO_JOB", "No OCR job"),
+        )
+
+    def queryset(self, request, queryset):
+        latest_ocr_status = OCRJob.objects.filter(
+            resource_file__resource_id=OuterRef("pk"),
+            resource_file__is_active=True,
+        ).order_by(
+            "-created_at",
+            "-pk",
+        ).values("status")[:1]
+
+        queryset = queryset.annotate(
+            _latest_ocr_status=Subquery(latest_ocr_status)
+        )
+
+        if self.value() == "NO_JOB":
+            return queryset.filter(_latest_ocr_status__isnull=True)
+
+        if self.value():
+            return queryset.filter(_latest_ocr_status=self.value())
+
+        return queryset
+
 @admin.register(Author)
-class AuthorAdmin(admin.ModelAdmin): list_display=("name","normalized_name"); search_fields=("name",)
+class AuthorAdmin(admin.ModelAdmin):
+    list_display = ("name", "normalized_name")
+    search_fields = ("name",)
+
+
 @admin.register(Category)
-class CategoryAdmin(admin.ModelAdmin): list_display=("name","parent"); search_fields=("name",)
-class ResourceFileInline(admin.TabularInline): model=ResourceFile; extra=0; readonly_fields=("file_type","size_bytes","sha256","version","created_at")
+class CategoryAdmin(admin.ModelAdmin):
+    list_display = ("name", "parent")
+    search_fields = ("name",)
+
+
 @admin.register(Resource)
-class ResourceAdmin(admin.ModelAdmin): list_display=("title","status","access_policy","category","created_by","created_at"); list_filter=("status","access_policy"); search_fields=("title","publisher","isbn","keywords"); filter_horizontal=("authors",); inlines=(ResourceFileInline,)
+class ResourceAdmin(admin.ModelAdmin):
+    form = ResourceAdminForm
+
+    list_display = (
+        "title",
+        "status",
+        "access_policy",
+        "category",
+        "created_by",
+        "created_at",
+    )
+
+    list_filter = (
+    "status",
+    "access_policy",
+    ResourceFileTypeFilter,
+    ResourceOCRStatusFilter,
+)
+
+    search_fields = ("title", "publisher", "isbn", "keywords")
+    filter_horizontal = ("authors",)
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+
+        uploaded_file = form.cleaned_data.get("new_file")
+
+        if uploaded_file:
+            try:
+                replace_resource_file(
+                    resource_id=obj.pk,
+                    user=request.user,
+                    uploaded_file=uploaded_file,
+                )
+            except DRFValidationError as exc:
+                raise DjangoValidationError(exc.detail)
+
+
 @admin.register(ResourceFile)
-class ResourceFileAdmin(admin.ModelAdmin): list_display=("resource","file_type","version","size_bytes","sha256","is_active"); readonly_fields=("file_type","size_bytes","sha256","version","created_at")
+class ResourceFileAdmin(admin.ModelAdmin):
+    list_display = (
+        "resource",
+        "version",
+        "file_type",
+        "size_bytes",
+        "is_active",
+        "uploaded_by",
+        "created_at",
+    )
+
+    list_filter = ("file_type", "is_active")
+    search_fields = ("resource__title", "sha256")
+
+    readonly_fields = (
+        "resource",
+        "file",
+        "file_type",
+        "size_bytes",
+        "sha256",
+        "version",
+        "is_active",
+        "uploaded_by",
+        "created_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
