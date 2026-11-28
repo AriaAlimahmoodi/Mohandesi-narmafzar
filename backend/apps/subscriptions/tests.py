@@ -149,3 +149,355 @@ class SubscriptionAPITests(TestCase):
         )
 
         self.assertEqual(response.status_code, 400)
+
+from apps.access_control.models import AccessGrant, AuditLog, SubscriptionPlanResource
+from apps.resources.models import Resource
+
+
+class AdminSubscriptionAPITests(TestCase):
+
+    def setUp(self):
+        self.client = APIClient()
+
+        self.admin = User.objects.create_user(
+            username="subscription_admin",
+            password="TestPassword123",
+            role=User.Role.ADMIN,
+        )
+        self.user = User.objects.create_user(
+            username="subscription_regular",
+            password="TestPassword123",
+        )
+
+        self.plan = SubscriptionPlan.objects.create(
+            name="Admin Test Plan",
+            duration_days=30,
+            price=150000,
+            is_active=True,
+        )
+
+        self.client.force_authenticate(user=self.admin)
+
+    def create_resource(
+        self,
+        title="Subscription Resource",
+        resource_status=Resource.Status.PUBLISHED,
+        access_policy=Resource.AccessPolicy.SUBSCRIPTION_LIMITED,
+    ):
+        return Resource.objects.create(
+            title=title,
+            status=resource_status,
+            access_policy=access_policy,
+            created_by=self.admin,
+        )
+
+    def test_regular_user_cannot_access_admin_subscription_endpoints(self):
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.get(
+            "/api/v1/admin/subscription-plans/",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_admin_can_create_subscription_plan_and_audit_is_recorded(self):
+        response = self.client.post(
+            "/api/v1/admin/subscription-plans/",
+            {
+                "name": "Annual Plan",
+                "description": "Annual access",
+                "duration_days": 365,
+                "price": 1000000,
+                "is_active": True,
+            },
+            format="json",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(
+            SubscriptionPlan.objects.filter(name="Annual Plan").exists()
+        )
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="SUBSCRIPTION_PLAN_CREATED",
+            ).exists()
+        )
+
+    def test_admin_can_update_subscription_plan_and_audit_is_recorded(self):
+        response = self.client.patch(
+            f"/api/v1/admin/subscription-plans/{self.plan.pk}/",
+            {"price": 200000, "duration_days": 60},
+            format="json",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        self.plan.refresh_from_db()
+        self.assertEqual(self.plan.price, 200000)
+        self.assertEqual(self.plan.duration_days, 60)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="SUBSCRIPTION_PLAN_UPDATED",
+            ).exists()
+        )
+
+    def test_admin_can_assign_published_subscription_resource_to_plan(self):
+        resource = self.create_resource()
+
+        response = self.client.post(
+            "/api/v1/admin/subscription-plan-resources/",
+            {
+                "plan": self.plan.pk,
+                "resource": resource.pk,
+                "operation": AccessGrant.Operation.READ,
+            },
+            format="json",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(
+            SubscriptionPlanResource.objects.filter(
+                plan=self.plan,
+                resource=resource,
+                operation=AccessGrant.Operation.READ,
+            ).exists()
+        )
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="SUBSCRIPTION_RESOURCE_ASSIGNED",
+            ).exists()
+        )
+
+    def test_admin_cannot_assign_draft_resource_to_plan(self):
+        resource = self.create_resource(
+            resource_status=Resource.Status.DRAFT,
+        )
+
+        response = self.client.post(
+            "/api/v1/admin/subscription-plan-resources/",
+            {
+                "plan": self.plan.pk,
+                "resource": resource.pk,
+                "operation": AccessGrant.Operation.READ,
+            },
+            format="json",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(
+            SubscriptionPlanResource.objects.filter(
+                plan=self.plan,
+                resource=resource,
+            ).exists()
+        )
+
+    def test_admin_cannot_assign_public_resource_to_plan(self):
+        resource = self.create_resource(
+            access_policy=Resource.AccessPolicy.PUBLIC,
+        )
+
+        response = self.client.post(
+            "/api/v1/admin/subscription-plan-resources/",
+            {
+                "plan": self.plan.pk,
+                "resource": resource.pk,
+                "operation": AccessGrant.Operation.READ,
+            },
+            format="json",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_subscription_cannot_grant_resource_management_operation(self):
+        resource = self.create_resource()
+
+        response = self.client.post(
+            "/api/v1/admin/subscription-plan-resources/",
+            {
+                "plan": self.plan.pk,
+                "resource": resource.pk,
+                "operation": AccessGrant.Operation.MANAGE_RESOURCE,
+            },
+            format="json",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_admin_can_create_subscription_with_calculated_end_date(self):
+        response = self.client.post(
+            "/api/v1/admin/subscriptions/",
+            {
+                "user": self.user.pk,
+                "plan": self.plan.pk,
+            },
+            format="json",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 201)
+
+        subscription = UserSubscription.objects.get(
+            user=self.user,
+            plan=self.plan,
+        )
+
+        expected_end = (
+            subscription.start_date
+            + timedelta(days=self.plan.duration_days)
+        )
+        self.assertEqual(subscription.end_date, expected_end)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="SUBSCRIPTION_CREATED",
+            ).exists()
+        )
+
+    def test_admin_cannot_subscribe_inactive_user(self):
+        inactive_user = User.objects.create_user(
+            username="inactive_subscription_user",
+            password="TestPassword123",
+            is_active=False,
+        )
+
+        response = self.client.post(
+            "/api/v1/admin/subscriptions/",
+            {
+                "user": inactive_user.pk,
+                "plan": self.plan.pk,
+            },
+            format="json",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(
+            UserSubscription.objects.filter(user=inactive_user).exists()
+        )
+
+    def test_admin_can_activate_subscription_and_audit_is_recorded(self):
+        subscription = UserSubscription.objects.create(
+            user=self.user,
+            plan=self.plan,
+            start_date=timezone.now() - timedelta(days=10),
+            end_date=timezone.now() - timedelta(days=1),
+            status=UserSubscription.Status.EXPIRED,
+        )
+
+        response = self.client.post(
+            f"/api/v1/admin/subscriptions/{subscription.pk}/activate/",
+            {},
+            format="json",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        subscription.refresh_from_db()
+        self.assertEqual(
+            subscription.status,
+            UserSubscription.Status.ACTIVE,
+        )
+        self.assertGreater(subscription.end_date, timezone.now())
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="SUBSCRIPTION_ACTIVATED",
+            ).exists()
+        )
+
+    def test_admin_can_renew_subscription_and_audit_is_recorded(self):
+        subscription = UserSubscription.objects.create(
+            user=self.user,
+            plan=self.plan,
+            start_date=timezone.now() - timedelta(days=10),
+            end_date=timezone.now() + timedelta(days=5),
+            status=UserSubscription.Status.ACTIVE,
+        )
+        old_end_date = subscription.end_date
+
+        response = self.client.post(
+            f"/api/v1/admin/subscriptions/{subscription.pk}/renew/",
+            {},
+            format="json",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        subscription.refresh_from_db()
+        self.assertEqual(
+            subscription.end_date,
+            old_end_date + timedelta(days=self.plan.duration_days),
+        )
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="SUBSCRIPTION_RENEWED",
+            ).exists()
+        )
+
+    def test_admin_can_cancel_subscription_and_audit_is_recorded(self):
+        subscription = UserSubscription.objects.create(
+            user=self.user,
+            plan=self.plan,
+            start_date=timezone.now() - timedelta(days=1),
+            end_date=timezone.now() + timedelta(days=29),
+            status=UserSubscription.Status.ACTIVE,
+        )
+
+        response = self.client.post(
+            f"/api/v1/admin/subscriptions/{subscription.pk}/cancel/",
+            {},
+            format="json",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        subscription.refresh_from_db()
+        self.assertEqual(
+            subscription.status,
+            UserSubscription.Status.CANCELLED,
+        )
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="SUBSCRIPTION_CANCELLED_BY_ADMIN",
+            ).exists()
+        )
+
+    def test_regular_user_cannot_perform_admin_subscription_actions(self):
+        subscription = UserSubscription.objects.create(
+            user=self.user,
+            plan=self.plan,
+            start_date=timezone.now() - timedelta(days=1),
+            end_date=timezone.now() + timedelta(days=29),
+            status=UserSubscription.Status.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.post(
+            f"/api/v1/admin/subscriptions/{subscription.pk}/cancel/",
+            {},
+            format="json",
+            HTTP_HOST="localhost",
+        )
+
+        self.assertEqual(response.status_code, 403)
+        subscription.refresh_from_db()
+        self.assertEqual(
+            subscription.status,
+            UserSubscription.Status.ACTIVE,
+        )
