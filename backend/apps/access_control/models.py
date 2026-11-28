@@ -1,4 +1,4 @@
-from django.conf import settings
+﻿from django.conf import settings
 from django.db import models
 from django.db.models import F, Q
 
@@ -47,11 +47,11 @@ class AccessGroupMembership(models.Model):
 class AccessGrant(models.Model):
 
     class Operation(models.TextChoices):
-        VIEW_METADATA = "VIEW_METADATA", "مشاهده اطلاعات"
-        PREVIEW = "PREVIEW", "پیش‌نمایش"
-        READ = "READ", "مطالعه آنلاین"
-        DOWNLOAD = "DOWNLOAD", "دانلود"
-        MANAGE_RESOURCE = "MANAGE_RESOURCE", "مدیریت و ویرایش منبع"
+        VIEW_METADATA = "VIEW_METADATA", "Ù…Ø´Ø§Ù‡Ø¯Ù‡ Ø§Ø·Ù„Ø§Ø¹Ø§Øª"
+        PREVIEW = "PREVIEW", "Ù¾ÛŒØ´â€ŒÙ†Ù…Ø§ÛŒØ´"
+        READ = "READ", "Ù…Ø·Ø§Ù„Ø¹Ù‡ Ø¢Ù†Ù„Ø§ÛŒÙ†"
+        DOWNLOAD = "DOWNLOAD", "Ø¯Ø§Ù†Ù„ÙˆØ¯"
+        MANAGE_RESOURCE = "MANAGE_RESOURCE", "Ù…Ø¯ÛŒØ±ÛŒØª Ùˆ ÙˆÛŒØ±Ø§ÛŒØ´ Ù…Ù†Ø¨Ø¹"
 
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -148,3 +148,48 @@ class SubscriptionPlanResource(models.Model):
 
     def __str__(self):
         return f"{self.plan} - {self.resource} - {self.operation}"
+
+class AuditLog(models.Model):
+    class Result(models.TextChoices):
+        SUCCESS = "SUCCESS", "Success"
+        FAILURE = "FAILURE", "Failure"
+
+    class Source(models.TextChoices):
+        API = "API", "API"
+        ADMIN = "ADMIN", "Admin Panel"
+        SYSTEM = "SYSTEM", "System"
+
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="audit_events",
+    )
+    action = models.CharField(max_length=100)
+    target_type = models.CharField(max_length=100)
+    target_id = models.CharField(max_length=100, blank=True)
+    target_label = models.CharField(max_length=255, blank=True)
+    result = models.CharField(
+        max_length=10,
+        choices=Result.choices,
+        default=Result.SUCCESS,
+    )
+    source = models.CharField(
+        max_length=10,
+        choices=Source.choices,
+        default=Source.API,
+    )
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ("-created_at", "-id")
+        indexes = [
+            models.Index(fields=["actor", "created_at"]),
+            models.Index(fields=["action", "created_at"]),
+            models.Index(fields=["target_type", "created_at"]),
+        ]
+
+    def __str__(self):
+        return f"{self.action} - {self.target_type} #{self.target_id}"

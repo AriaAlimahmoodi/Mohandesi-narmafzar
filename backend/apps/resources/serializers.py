@@ -2,6 +2,9 @@ from django.db import transaction
 from django.urls import reverse
 from rest_framework import serializers
 
+from apps.access_control.audit import record_audit_event
+from apps.access_control.models import AuditLog
+
 from .models import Author, Category, Resource, ResourceFile
 from .services import register_resource, replace_resource_file
 
@@ -126,6 +129,9 @@ class ResourceSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def update(self, instance, validated_data):
+        previous_status = instance.status
+        previous_policy = instance.access_policy
+
         uploaded = validated_data.pop("file", None)
         authors = validated_data.pop("authors", None)
 
@@ -136,6 +142,34 @@ class ResourceSerializer(serializers.ModelSerializer):
 
         if authors is not None:
             instance.authors.set(authors)
+
+        if previous_status != instance.status:
+            record_audit_event(
+                actor=self.context["request"].user,
+                action="RESOURCE_STATUS_CHANGED",
+                target_type="Resource",
+                target_id=instance.pk,
+                target_label=instance.title,
+                source=AuditLog.Source.API,
+                details={
+                    "previous_status": previous_status,
+                    "new_status": instance.status,
+                },
+            )
+
+        if previous_policy != instance.access_policy:
+            record_audit_event(
+                actor=self.context["request"].user,
+                action="RESOURCE_ACCESS_POLICY_CHANGED",
+                target_type="Resource",
+                target_id=instance.pk,
+                target_label=instance.title,
+                source=AuditLog.Source.API,
+                details={
+                    "previous_policy": previous_policy,
+                    "new_policy": instance.access_policy,
+                },
+            )
 
         if uploaded:
             replace_resource_file(

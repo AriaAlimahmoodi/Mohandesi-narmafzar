@@ -3,7 +3,8 @@ from django.db.models import Q, Max
 from django.utils import timezone
 from rest_framework import serializers
 
-from apps.access_control.models import AccessGrant, AccessGroupMembership
+from apps.access_control.models import AccessGrant, AccessGroupMembership, AuditLog
+from apps.access_control.audit import record_audit_event
 from apps.subscriptions.models import UserSubscription
 
 from .models import Resource, ResourceFile
@@ -50,6 +51,14 @@ def register_resource(*, user, resource_data, uploaded_file):
 
             new_file.save()
 
+        record_audit_event(
+            actor=user,
+            action="RESOURCE_CREATED",
+            target_type="Resource",
+            target_id=resource.pk,
+            target_label=resource.title,
+            source=AuditLog.Source.API,
+        )
         return resource
 
     except Exception as exc:
@@ -64,7 +73,7 @@ def register_resource(*, user, resource_data, uploaded_file):
         raise
 
 
-def replace_resource_file(*, resource_id, user, uploaded_file):
+def replace_resource_file(*, resource_id, user, uploaded_file, source=AuditLog.Source.API):
     file_type = validate_resource_file(uploaded_file)
     fingerprint = sha256(uploaded_file)
 
@@ -132,6 +141,18 @@ def replace_resource_file(*, resource_id, user, uploaded_file):
             new_file.is_active = True
             new_file.save(update_fields=["is_active"])
 
+        record_audit_event(
+            actor=user,
+            action="RESOURCE_FILE_REPLACED",
+            target_type="Resource",
+            target_id=resource.pk,
+            target_label=resource.title,
+            source=source,
+            details={
+                "version": new_file.version,
+                "file_type": new_file.file_type,
+            },
+        )
         return new_file
 
     except Exception as exc:

@@ -1,4 +1,4 @@
-﻿
+
 from django import forms
 from django.contrib import admin
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -6,6 +6,8 @@ from django.db.models import OuterRef, Subquery
 from rest_framework.exceptions import ValidationError as DRFValidationError
 
 from apps.document_processing.models import OCRJob
+from apps.access_control.models import AuditLog
+from apps.access_control.audit import record_audit_event
 from .models import Author, Category, Resource, ResourceFile
 from .services import replace_resource_file
 from .validators import validate_resource_file, sha256 as calculate_sha256
@@ -173,7 +175,55 @@ class ResourceAdmin(admin.ModelAdmin):
     filter_horizontal = ("authors",)
 
     def save_model(self, request, obj, form, change):
+        previous_values = None
+
+        if change:
+            previous_values = (
+                Resource.objects
+                .filter(pk=obj.pk)
+                .values("status", "access_policy", "title")
+                .first()
+            )
+
         super().save_model(request, obj, form, change)
+
+        if not change:
+            record_audit_event(
+                actor=request.user,
+                action="RESOURCE_CREATED",
+                target_type="Resource",
+                target_id=obj.pk,
+                target_label=obj.title,
+                source=AuditLog.Source.ADMIN,
+            )
+        elif previous_values:
+            if previous_values["status"] != obj.status:
+                record_audit_event(
+                    actor=request.user,
+                    action="RESOURCE_STATUS_CHANGED",
+                    target_type="Resource",
+                    target_id=obj.pk,
+                    target_label=obj.title,
+                    source=AuditLog.Source.ADMIN,
+                    details={
+                        "previous_status": previous_values["status"],
+                        "new_status": obj.status,
+                    },
+                )
+
+            if previous_values["access_policy"] != obj.access_policy:
+                record_audit_event(
+                    actor=request.user,
+                    action="RESOURCE_ACCESS_POLICY_CHANGED",
+                    target_type="Resource",
+                    target_id=obj.pk,
+                    target_label=obj.title,
+                    source=AuditLog.Source.ADMIN,
+                    details={
+                        "previous_policy": previous_values["access_policy"],
+                        "new_policy": obj.access_policy,
+                    },
+                )
 
         uploaded_file = form.cleaned_data.get("new_file")
 
@@ -183,10 +233,39 @@ class ResourceAdmin(admin.ModelAdmin):
                     resource_id=obj.pk,
                     user=request.user,
                     uploaded_file=uploaded_file,
+                    source=AuditLog.Source.ADMIN,
                 )
             except DRFValidationError as exc:
                 raise DjangoValidationError(exc.detail)
+    def delete_model(self, request, obj):
+        resource_id = obj.pk
+        resource_title = obj.title
 
+        super().delete_model(request, obj)
+
+        record_audit_event(
+            actor=request.user,
+            action="RESOURCE_DELETED",
+            target_type="Resource",
+            target_id=resource_id,
+            target_label=resource_title,
+            source=AuditLog.Source.ADMIN,
+        )
+
+    def delete_queryset(self, request, queryset):
+        resources = list(queryset.values_list("pk", "title"))
+
+        super().delete_queryset(request, queryset)
+
+        for resource_id, resource_title in resources:
+            record_audit_event(
+                actor=request.user,
+                action="RESOURCE_DELETED",
+                target_type="Resource",
+                target_id=resource_id,
+                target_label=resource_title,
+                source=AuditLog.Source.ADMIN,
+            )
 
 @admin.register(ResourceFile)
 class ResourceFileAdmin(admin.ModelAdmin):

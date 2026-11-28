@@ -1,4 +1,4 @@
-
+﻿
 from django.urls import path
 
 from apps.access_control.views import (
@@ -9,7 +9,10 @@ from apps.access_control.views import (
     AccessGrantDetailView,
 )
 
+from apps.access_control.audit_views import AuditLogListView
+
 urlpatterns = [
+    path("access-control/audit-logs/", AuditLogListView.as_view(), name="audit-log-list"),
     path(
         "access-control/groups/",
         AccessGroupListCreateView.as_view(),
@@ -36,3 +39,4 @@ urlpatterns = [
         name="access-grant-detail",
     ),
 ]
+
