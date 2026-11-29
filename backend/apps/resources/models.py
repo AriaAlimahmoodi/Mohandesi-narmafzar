@@ -205,3 +205,40 @@ class ResourceFile(models.Model):
             self.sha256 = sha256(self.file)
 
         super().save(*args, **kwargs)
+
+class ResourceActivity(models.Model):
+    class EventType(models.TextChoices):
+        VIEW = "VIEW", "View"
+        DOWNLOAD = "DOWNLOAD", "Download"
+
+    resource = models.ForeignKey(
+        Resource,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="activities",
+    )
+    resource_title = models.CharField(max_length=500)
+    event_type = models.CharField(
+        max_length=10,
+        choices=EventType.choices,
+        db_index=True,
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="resource_activities",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ("-created_at", "-id")
+        indexes = [
+            models.Index(fields=("event_type", "created_at")),
+            models.Index(fields=("resource", "event_type")),
+        ]
+
+    def __str__(self):
+        return f"{self.event_type} - {self.resource_title}"

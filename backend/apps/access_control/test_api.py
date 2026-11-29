@@ -1,4 +1,4 @@
-
+﻿
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.urls import reverse
@@ -6,6 +6,7 @@ from django.urls import reverse
 from rest_framework.test import APIClient
 
 from apps.access_control.models import (
+    AuditLog,
     AccessGrant,
     AccessGroup,
     AccessGroupMembership,
@@ -204,3 +205,188 @@ class AccessControlAPITests(TestCase):
         )
 
         self.assertEqual(response.status_code, 403)
+
+
+
+    def test_group_creation_is_audited(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.post(
+            reverse("access-group-list"),
+            {"name": "Audited Group"},
+        )
+
+        self.assertEqual(response.status_code, 201)
+        group = AccessGroup.objects.get(name="Audited Group")
+
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="ACCESS_GROUP_CREATED",
+                target_type="AccessGroup",
+                target_id=str(group.pk),
+                target_label=group.name,
+                result=AuditLog.Result.SUCCESS,
+            ).exists()
+        )
+
+    def test_group_update_is_audited(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.patch(
+            reverse("access-group-detail", kwargs={"pk": self.group.pk}),
+            {"name": "Updated Researchers"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="ACCESS_GROUP_UPDATED",
+                target_type="AccessGroup",
+                target_id=str(self.group.pk),
+                target_label="Updated Researchers",
+            ).exists()
+        )
+
+    def test_group_deletion_is_audited(self):
+        self.client.force_authenticate(user=self.admin)
+        group_id = self.group.pk
+
+        response = self.client.delete(
+            reverse("access-group-detail", kwargs={"pk": group_id})
+        )
+
+        self.assertEqual(response.status_code, 204)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="ACCESS_GROUP_DELETED",
+                target_type="AccessGroup",
+                target_id=str(group_id),
+            ).exists()
+        )
+
+    def test_group_member_addition_is_audited(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.post(
+            reverse(
+                "access-group-membership",
+                kwargs={
+                    "group_id": self.group.pk,
+                    "user_id": self.user.pk,
+                },
+            )
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="ACCESS_GROUP_MEMBER_ADDED",
+                target_type="AccessGroupMembership",
+                target_label=f"{self.group.name} / {self.user.username}",
+            ).exists()
+        )
+
+    def test_duplicate_group_membership_does_not_create_extra_audit(self):
+        self.client.force_authenticate(user=self.admin)
+        url = reverse(
+            "access-group-membership",
+            kwargs={
+                "group_id": self.group.pk,
+                "user_id": self.user.pk,
+            },
+        )
+
+        first_response = self.client.post(url)
+        second_response = self.client.post(url)
+
+        self.assertEqual(first_response.status_code, 201)
+        self.assertEqual(second_response.status_code, 200)
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action="ACCESS_GROUP_MEMBER_ADDED",
+                target_type="AccessGroupMembership",
+            ).count(),
+            1,
+        )
+
+    def test_group_member_removal_is_audited(self):
+        membership = AccessGroupMembership.objects.create(
+            group=self.group,
+            user=self.user,
+        )
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.delete(
+            reverse(
+                "access-group-membership",
+                kwargs={
+                    "group_id": self.group.pk,
+                    "user_id": self.user.pk,
+                },
+            )
+        )
+
+        self.assertEqual(response.status_code, 204)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="ACCESS_GROUP_MEMBER_REMOVED",
+                target_type="AccessGroupMembership",
+                target_id=str(membership.pk),
+            ).exists()
+        )
+
+    def test_grant_creation_is_audited(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.post(
+            reverse("access-grant-list"),
+            {
+                "user": self.user.pk,
+                "resource": self.resource.pk,
+                "operation": AccessGrant.Operation.DOWNLOAD,
+            },
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        grant = AccessGrant.objects.get(
+            user=self.user,
+            resource=self.resource,
+            operation=AccessGrant.Operation.DOWNLOAD,
+        )
+
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="ACCESS_GRANT_CREATED",
+                target_type="AccessGrant",
+                target_id=str(grant.pk),
+            ).exists()
+        )
+
+    def test_grant_revocation_is_audited(self):
+        grant = AccessGrant.objects.create(
+            user=self.user,
+            resource=self.resource,
+            operation=AccessGrant.Operation.DOWNLOAD,
+            created_by=self.admin,
+        )
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.delete(
+            reverse("access-grant-detail", kwargs={"pk": grant.pk})
+        )
+
+        self.assertEqual(response.status_code, 204)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                actor=self.admin,
+                action="ACCESS_GRANT_REVOKED",
+                target_type="AccessGrant",
+                target_id=str(grant.pk),
+            ).exists()
+        )

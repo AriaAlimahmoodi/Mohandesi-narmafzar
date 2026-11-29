@@ -1,10 +1,12 @@
-
+﻿from django.db import transaction
 from django.shortcuts import get_object_or_404
 
 from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.access_control.api_permissions import IsSuperAdmin
+from apps.access_control.audit import record_audit_event
 from apps.access_control.models import (
     AccessGrant,
     AccessGroup,
@@ -14,7 +16,6 @@ from apps.access_control.serializers import (
     AccessGrantSerializer,
     AccessGroupSerializer,
 )
-from apps.access_control.api_permissions import IsSuperAdmin
 from apps.identity.models import User
 
 
@@ -23,16 +24,76 @@ class AccessGroupListCreateView(generics.ListCreateAPIView):
     serializer_class = AccessGroupSerializer
     permission_classes = [IsSuperAdmin]
 
+    @transaction.atomic
+    def perform_create(self, serializer):
+        group = serializer.save()
+
+        record_audit_event(
+            actor=self.request.user,
+            action="ACCESS_GROUP_CREATED",
+            target_type="AccessGroup",
+            target_id=group.pk,
+            target_label=group.name,
+            details={
+                "name": group.name,
+                "is_active": group.is_active,
+            },
+        )
+
 
 class AccessGroupDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = AccessGroup.objects.all()
     serializer_class = AccessGroupSerializer
     permission_classes = [IsSuperAdmin]
 
+    @transaction.atomic
+    def perform_update(self, serializer):
+        group = serializer.instance
+        previous = {
+            "name": group.name,
+            "description": group.description,
+            "is_active": group.is_active,
+        }
+
+        group = serializer.save()
+
+        record_audit_event(
+            actor=self.request.user,
+            action="ACCESS_GROUP_UPDATED",
+            target_type="AccessGroup",
+            target_id=group.pk,
+            target_label=group.name,
+            details={
+                "previous": previous,
+                "new": {
+                    "name": group.name,
+                    "description": group.description,
+                    "is_active": group.is_active,
+                },
+            },
+        )
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        group_id = instance.pk
+        group_name = instance.name
+
+        record_audit_event(
+            actor=self.request.user,
+            action="ACCESS_GROUP_DELETED",
+            target_type="AccessGroup",
+            target_id=group_id,
+            target_label=group_name,
+            details={"name": group_name},
+        )
+
+        instance.delete()
+
 
 class AccessGroupMembershipView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @transaction.atomic
     def post(self, request, group_id, user_id):
         group = get_object_or_404(AccessGroup, pk=group_id)
         user = get_object_or_404(User, pk=user_id)
@@ -42,12 +103,27 @@ class AccessGroupMembershipView(APIView):
             user=user,
         )
 
+        if created:
+            record_audit_event(
+                actor=request.user,
+                action="ACCESS_GROUP_MEMBER_ADDED",
+                target_type="AccessGroupMembership",
+                target_id=membership.pk,
+                target_label=f"{group.name} / {user.username}",
+                details={
+                    "group_id": group.pk,
+                    "group_name": group.name,
+                    "user_id": user.pk,
+                    "username": user.username,
+                },
+            )
+
         return Response(
             {
                 "detail": (
-                    "عضویت ایجاد شد."
+                    "Ø¹Ø¶ÙˆÛŒØª Ø§ÛŒØ¬Ø§Ø¯ Ø´Ø¯."
                     if created
-                    else "این کاربر از قبل عضو گروه است."
+                    else "Ø§ÛŒÙ† Ú©Ø§Ø±Ø¨Ø± Ø§Ø² Ù‚Ø¨Ù„ Ø¹Ø¶Ùˆ Ú¯Ø±ÙˆÙ‡ Ø§Ø³Øª."
                 ),
                 "group_id": group.id,
                 "user_id": user.id,
@@ -55,11 +131,32 @@ class AccessGroupMembershipView(APIView):
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
+    @transaction.atomic
     def delete(self, request, group_id, user_id):
         membership = get_object_or_404(
-            AccessGroupMembership,
+            AccessGroupMembership.objects.select_related("group", "user"),
             group_id=group_id,
             user_id=user_id,
+        )
+
+        group_id = membership.group_id
+        group_name = membership.group.name
+        user_id = membership.user_id
+        username = membership.user.username
+        membership_id = membership.pk
+
+        record_audit_event(
+            actor=request.user,
+            action="ACCESS_GROUP_MEMBER_REMOVED",
+            target_type="AccessGroupMembership",
+            target_id=membership_id,
+            target_label=f"{group_name} / {username}",
+            details={
+                "group_id": group_id,
+                "group_name": group_name,
+                "user_id": user_id,
+                "username": username,
+            },
         )
 
         membership.delete()
@@ -97,8 +194,24 @@ class AccessGrantListCreateView(generics.ListCreateAPIView):
 
         return queryset
 
+    @transaction.atomic
     def perform_create(self, serializer):
-        serializer.save(created_by=self.request.user)
+        grant = serializer.save(created_by=self.request.user)
+
+        record_audit_event(
+            actor=self.request.user,
+            action="ACCESS_GRANT_CREATED",
+            target_type="AccessGrant",
+            target_id=grant.pk,
+            target_label=str(grant),
+            details={
+                "operation": grant.operation,
+                "user_id": grant.user_id,
+                "group_id": grant.group_id,
+                "resource_id": grant.resource_id,
+                "collection_id": grant.collection_id,
+            },
+        )
 
 
 class AccessGrantDetailView(generics.RetrieveDestroyAPIView):
@@ -111,3 +224,25 @@ class AccessGrantDetailView(generics.RetrieveDestroyAPIView):
     )
     serializer_class = AccessGrantSerializer
     permission_classes = [IsSuperAdmin]
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        grant_id = instance.pk
+        grant_label = str(instance)
+
+        record_audit_event(
+            actor=self.request.user,
+            action="ACCESS_GRANT_REVOKED",
+            target_type="AccessGrant",
+            target_id=grant_id,
+            target_label=grant_label,
+            details={
+                "operation": instance.operation,
+                "user_id": instance.user_id,
+                "group_id": instance.group_id,
+                "resource_id": instance.resource_id,
+                "collection_id": instance.collection_id,
+            },
+        )
+
+        instance.delete()

@@ -17,12 +17,20 @@ from rest_framework.test import APIRequestFactory
 from apps.resources.serializers import ResourceSerializer
 
 from apps.access_control.models import (
+    AuditLog,
     AccessGrant,
     AccessGroup,
     AccessGroupMembership,
     SubscriptionPlanCollection,
 )
-from apps.resources.models import Collection, Resource, ResourceFile
+from apps.resources.models import (
+    Category,
+    Collection,
+    Resource,
+    ResourceActivity,
+    ResourceFile,
+    Tag,
+)
 from apps.subscriptions.models import SubscriptionPlan, UserSubscription
 
 from apps.resources.validators import (
@@ -77,6 +85,12 @@ class ResourceAccessTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            ResourceActivity.objects.filter(
+                event_type=ResourceActivity.EventType.DOWNLOAD
+            ).count(),
+            0,
+        )
 
     def test_user_with_download_grant_can_download(self):
         AccessGrant.objects.create(
@@ -94,6 +108,11 @@ class ResourceAccessTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("attachment", response["Content-Disposition"])
+        activity = ResourceActivity.objects.get(
+            event_type=ResourceActivity.EventType.DOWNLOAD
+        )
+        self.assertEqual(activity.resource, self.resource)
+        self.assertEqual(activity.user, self.user)
 
     def test_super_admin_can_download(self):
         super_admin = User.objects.create_superuser(
@@ -109,6 +128,95 @@ class ResourceAccessTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
+        activity = ResourceActivity.objects.get(
+            event_type=ResourceActivity.EventType.DOWNLOAD
+        )
+        self.assertEqual(activity.resource, self.resource)
+        self.assertEqual(activity.user, super_admin)
+
+    def test_successful_resource_detail_view_is_tracked(self):
+        AccessGrant.objects.create(
+            user=self.user,
+            resource=self.resource,
+            operation=AccessGrant.Operation.VIEW_METADATA,
+            created_by=self.admin,
+        )
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.get(
+            f"/api/v1/resources/{self.resource.id}/"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        activity = ResourceActivity.objects.get(
+            event_type=ResourceActivity.EventType.VIEW
+        )
+        self.assertEqual(activity.resource, self.resource)
+        self.assertEqual(activity.user, self.user)
+
+
+    def test_resource_update_with_current_version_succeeds(self):
+        self.client.force_authenticate(user=self.admin)
+        expected_version = self.resource.updated_at.isoformat()
+
+        response = self.client.patch(
+            f"/api/v1/resources/{self.resource.id}/",
+            {
+                "title": "Updated Resource Title",
+                "expected_updated_at": expected_version,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.resource.refresh_from_db()
+        self.assertEqual(self.resource.title, "Updated Resource Title")
+        self.assertNotEqual(
+            self.resource.updated_at.isoformat(),
+            expected_version,
+        )
+
+    def test_resource_update_with_stale_version_returns_conflict(self):
+        self.client.force_authenticate(user=self.admin)
+        stale_version = self.resource.updated_at.isoformat()
+
+        first_response = self.client.patch(
+            f"/api/v1/resources/{self.resource.id}/",
+            {
+                "title": "First Update",
+                "expected_updated_at": stale_version,
+            },
+            format="json",
+        )
+        self.assertEqual(first_response.status_code, 200)
+
+        second_response = self.client.patch(
+            f"/api/v1/resources/{self.resource.id}/",
+            {
+                "title": "Stale Update",
+                "expected_updated_at": stale_version,
+            },
+            format="json",
+        )
+
+        self.assertEqual(second_response.status_code, 409)
+        self.resource.refresh_from_db()
+        self.assertEqual(self.resource.title, "First Update")
+        self.assertIn("current_updated_at", second_response.data)
+
+    def test_resource_update_without_version_returns_validation_error(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.patch(
+            f"/api/v1/resources/{self.resource.id}/",
+            {"title": "Update Without Version"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("expected_updated_at", response.data)
+        self.resource.refresh_from_db()
+        self.assertEqual(self.resource.title, "Test Resource")
 
 
 class ResourceListAccessTests(TestCase):
@@ -438,7 +546,10 @@ class ResourceFileReplacementTests(TestCase):
 
         serializer = ResourceSerializer(
             instance=self.resource,
-            data={"file": uploaded},
+            data={
+            "file": uploaded,
+            "expected_updated_at": self.resource.updated_at.isoformat(),
+        },
             partial=True,
             context={"request": request},
         )
@@ -803,3 +914,156 @@ class ResourceSearchTests(TestCase):
             response.data["results"][0]["id"],
             resource.id,
         )
+
+
+class TaxonomyAuditAPITests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.admin = User.objects.create_user(
+            username="taxonomy_admin",
+            password="password123",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        self.client.force_authenticate(user=self.admin)
+
+    def audit_event(self, action, target_type, target_id):
+        return AuditLog.objects.get(
+            action=action,
+            target_type=target_type,
+            target_id=str(target_id),
+        )
+
+    def test_category_creation_is_audited(self):
+        response = self.client.post(
+            "/api/v1/categories/",
+            {"name": "Science", "parent": None},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        category = Category.objects.get(name="Science")
+        event = self.audit_event("CATEGORY_CREATED", "Category", category.pk)
+        self.assertEqual(event.actor, self.admin)
+        self.assertEqual(event.target_label, "Science")
+
+    def test_category_update_is_audited(self):
+        category = Category.objects.create(name="Old Science")
+
+        response = self.client.patch(
+            f"/api/v1/categories/{category.pk}/",
+            {"name": "New Science"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        event = self.audit_event("CATEGORY_UPDATED", "Category", category.pk)
+        self.assertEqual(event.details["previous"]["name"], "Old Science")
+        self.assertEqual(event.details["new"]["name"], "New Science")
+
+    def test_category_deletion_is_audited(self):
+        category = Category.objects.create(name="Delete Science")
+
+        response = self.client.delete(f"/api/v1/categories/{category.pk}/")
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(Category.objects.filter(pk=category.pk).exists())
+        event = self.audit_event("CATEGORY_DELETED", "Category", category.pk)
+        self.assertEqual(event.target_label, "Delete Science")
+
+    def test_tag_creation_is_audited(self):
+        response = self.client.post(
+            "/api/v1/tags/",
+            {"name": "Research"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        tag = Tag.objects.get(name="Research")
+        event = self.audit_event("TAG_CREATED", "Tag", tag.pk)
+        self.assertEqual(event.actor, self.admin)
+
+    def test_tag_update_is_audited(self):
+        tag = Tag.objects.create(name="Old Tag")
+
+        response = self.client.patch(
+            f"/api/v1/tags/{tag.pk}/",
+            {"name": "New Tag"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        event = self.audit_event("TAG_UPDATED", "Tag", tag.pk)
+        self.assertEqual(event.details["previous"]["name"], "Old Tag")
+        self.assertEqual(event.details["new"]["name"], "New Tag")
+
+    def test_tag_deletion_is_audited(self):
+        tag = Tag.objects.create(name="Delete Tag")
+
+        response = self.client.delete(f"/api/v1/tags/{tag.pk}/")
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(Tag.objects.filter(pk=tag.pk).exists())
+        self.audit_event("TAG_DELETED", "Tag", tag.pk)
+
+    def test_collection_creation_is_audited(self):
+        response = self.client.post(
+            "/api/v1/collections/",
+            {
+                "name": "Featured Collection",
+                "access_policy": Resource.AccessPolicy.PUBLIC,
+                "description": "Featured resources",
+                "is_active": True,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        collection = Collection.objects.get(name="Featured Collection")
+        event = self.audit_event(
+            "COLLECTION_CREATED",
+            "Collection",
+            collection.pk,
+        )
+        self.assertEqual(event.actor, self.admin)
+        self.assertEqual(event.target_label, collection.name)
+
+    def test_collection_update_is_audited(self):
+        collection = Collection.objects.create(
+            name="Old Collection",
+            created_by=self.admin,
+        )
+
+        response = self.client.patch(
+            f"/api/v1/collections/{collection.pk}/",
+            {"name": "New Collection"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        event = self.audit_event(
+            "COLLECTION_UPDATED",
+            "Collection",
+            collection.pk,
+        )
+        self.assertEqual(event.details["previous"]["name"], "Old Collection")
+        self.assertEqual(event.details["new"]["name"], "New Collection")
+
+    def test_collection_deletion_is_audited(self):
+        collection = Collection.objects.create(
+            name="Delete Collection",
+            created_by=self.admin,
+        )
+
+        response = self.client.delete(
+            f"/api/v1/collections/{collection.pk}/"
+        )
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(Collection.objects.filter(pk=collection.pk).exists())
+        event = self.audit_event(
+            "COLLECTION_DELETED",
+            "Collection",
+            collection.pk,
+        )
+        self.assertEqual(event.target_label, "Delete Collection")

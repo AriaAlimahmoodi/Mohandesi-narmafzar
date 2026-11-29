@@ -2,6 +2,7 @@
 from django.db import transaction
 from django.urls import reverse
 from rest_framework import serializers
+from rest_framework.exceptions import APIException
 
 from apps.access_control.audit import record_audit_event
 from apps.access_control.models import AuditLog
@@ -98,6 +99,12 @@ class ResourceFileSerializer(serializers.ModelSerializer):
         return request.build_absolute_uri(url)
 
 
+class ResourceVersionConflict(APIException):
+    status_code = 409
+    default_detail = "Resource version conflict."
+    default_code = "resource_version_conflict"
+
+
 class ResourceSerializer(serializers.ModelSerializer):
     authors = AuthorSerializer(many=True, read_only=True)
 
@@ -136,6 +143,11 @@ class ResourceSerializer(serializers.ModelSerializer):
         required=False,
     )
 
+    expected_updated_at = serializers.DateTimeField(
+        write_only=True,
+        required=False,
+    )
+
     class Meta:
         model = Resource
         fields = (
@@ -159,6 +171,7 @@ class ResourceSerializer(serializers.ModelSerializer):
             "access_policy",
             "files",
             "file",
+            "expected_updated_at",
             "created_at",
             "updated_at",
         )
@@ -193,6 +206,29 @@ class ResourceSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def update(self, instance, validated_data):
+        expected_updated_at = validated_data.pop(
+            "expected_updated_at",
+            None,
+        )
+
+        if expected_updated_at is None:
+            raise serializers.ValidationError({
+                "expected_updated_at": (
+                    "This field is required when updating a resource."
+                )
+            })
+
+        instance = Resource.objects.select_for_update().get(pk=instance.pk)
+
+        if instance.updated_at != expected_updated_at:
+            raise ResourceVersionConflict(detail={
+                "detail": (
+                    "This resource was modified by another request. "
+                    "Reload it before trying again."
+                ),
+                "current_updated_at": instance.updated_at.isoformat(),
+            })
+
         previous_status = instance.status
         previous_policy = instance.access_policy
 

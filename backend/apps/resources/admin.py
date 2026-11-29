@@ -8,7 +8,7 @@ from rest_framework.exceptions import ValidationError as DRFValidationError
 from apps.document_processing.models import OCRJob
 from apps.access_control.models import AuditLog
 from apps.access_control.audit import record_audit_event
-from .models import Author, Category, Collection, Resource, ResourceFile, Tag
+from .models import Author, Category, Collection, Resource, ResourceActivity, ResourceFile, Tag
 from .services import replace_resource_file
 from .validators import validate_resource_file, sha256 as calculate_sha256
 
@@ -361,3 +361,26 @@ class CollectionAdmin(admin.ModelAdmin):
             target_label=collection_name,
             source=AuditLog.Source.ADMIN,
         )
+
+
+@admin.register(ResourceActivity)
+class ResourceActivityAdmin(admin.ModelAdmin):
+    list_display = ("resource_title", "event_type", "user", "created_at")
+    list_filter = ("event_type", "created_at")
+    search_fields = ("resource_title",)
+    readonly_fields = (
+        "resource",
+        "resource_title",
+        "event_type",
+        "user",
+        "created_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
