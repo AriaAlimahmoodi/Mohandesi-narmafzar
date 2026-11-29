@@ -23,6 +23,7 @@ class RetrievalSecurityTests(TestCase):
         self.resource = Resource.objects.create(
             title="Retrieval Security Test",
             status=Resource.Status.PUBLISHED,
+            access_policy=Resource.AccessPolicy.SUBSCRIPTION_LIMITED,
             created_by=self.user,
         )
 
