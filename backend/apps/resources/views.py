@@ -5,6 +5,8 @@ from drf_spectacular.utils import extend_schema
 from drf_spectacular.types import OpenApiTypes
 from rest_framework import generics, permissions
 from rest_framework.views import APIView
+from rest_framework.response import Response
+from .search import search_resources
 from .services import get_accessible_resources
 from apps.access_control.models import AccessGrant
 from apps.access_control.services.permissions import can_access_resource
@@ -180,3 +182,11 @@ class CategoryDetailView(generics.RetrieveUpdateDestroyAPIView):
             if not request.user.is_authenticated or not request.user.is_librarian():
                 self.permission_denied(request)
         super().check_permissions(request)
+
+
+class ResourceSearchView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        data = search_resources(user=request.user, params=request.query_params)
+        return Response(data)

@@ -68,6 +68,15 @@ class Resource(models.Model):
     )
     publisher = models.CharField(max_length=255, blank=True)
     publication_year = models.PositiveIntegerField(null=True, blank=True)
+    publication_year_calendar = models.CharField(
+        max_length=12,
+        choices=[
+            ("GREGORIAN", "Gregorian"),
+            ("JALALI", "Solar Hijri"),
+        ],
+        null=True,
+        blank=True,
+    )
     language = models.CharField(max_length=50, blank=True)
     category = models.ForeignKey(
         Category,

@@ -11,6 +11,7 @@ from .views import (
     ResourceListCreateView,
     ResourceDetailView,
     ResourceFileDownloadView,
+    ResourceSearchView,
 )
 
 urlpatterns = [
@@ -22,6 +23,7 @@ urlpatterns = [
     path("collections/", CollectionListCreateView.as_view(), name="collection-list"),
     path("collections/<int:pk>/", CollectionDetailView.as_view(), name="collection-detail"),
     path("resources/", ResourceListCreateView.as_view(), name="resource-list"),
+    path("resources/search/", ResourceSearchView.as_view(), name="resource-search"),
     path("resources/<int:pk>/", ResourceDetailView.as_view(), name="resource-detail"),
     path(
         "resources/<int:resource_id>/files/<int:file_id>/download/",

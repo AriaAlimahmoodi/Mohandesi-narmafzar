@@ -147,6 +147,7 @@ class ResourceSerializer(serializers.ModelSerializer):
             "tag_ids",
             "publisher",
             "publication_year",
+            "publication_year_calendar",
             "language",
             "category",
             "category_id",

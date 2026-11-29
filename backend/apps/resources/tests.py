@@ -2,6 +2,7 @@ import hashlib
 import io
 import zipfile
 from datetime import timedelta
+from django.utils import timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from unittest.mock import patch
@@ -15,8 +16,15 @@ from rest_framework.test import APIClient
 from rest_framework.test import APIRequestFactory
 from apps.resources.serializers import ResourceSerializer
 
-from apps.access_control.models import AccessGrant
-from apps.resources.models import Resource, ResourceFile
+from apps.access_control.models import (
+    AccessGrant,
+    AccessGroup,
+    AccessGroupMembership,
+    SubscriptionPlanCollection,
+)
+from apps.resources.models import Collection, Resource, ResourceFile
+from apps.subscriptions.models import SubscriptionPlan, UserSubscription
+
 from apps.resources.validators import (
     sha256,
     validate_resource_file,
@@ -489,4 +497,309 @@ class ResourceFileReplacementTests(TestCase):
         self.assertEqual(
             ResourceFile.objects.filter(resource=self.resource).count(),
             1,
+        )
+
+
+class CollectionResourceVisibilityTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+
+        self.admin = User.objects.create_user(
+            username="collection_admin",
+            password="password123",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        self.user = User.objects.create_user(
+            username="collection_user",
+            password="password123",
+            role=User.Role.USER,
+            is_active=True,
+        )
+        self.resource = Resource.objects.create(
+            title="Collection Controlled Resource",
+            status=Resource.Status.PUBLISHED,
+            access_policy=None,
+            created_by=self.admin,
+        )
+
+    def list_titles(self):
+        self.client.force_authenticate(user=self.user)
+        response = self.client.get("/api/v1/resources/")
+        self.assertEqual(response.status_code, 200)
+        return [item["title"] for item in response.data]
+
+    def create_collection(self, name, policy):
+        collection = Collection.objects.create(
+            name=name,
+            access_policy=policy,
+            created_by=self.admin,
+            is_active=True,
+        )
+        collection.resources.add(self.resource)
+        return collection
+
+    def test_inherits_public_policy_from_active_collection(self):
+        self.create_collection(
+            "Public Collection",
+            Resource.AccessPolicy.PUBLIC,
+        )
+
+        self.assertIn("Collection Controlled Resource", self.list_titles())
+
+    def test_conflicting_collection_policies_deny_visibility(self):
+        self.create_collection(
+            "Public Collection Conflict",
+            Resource.AccessPolicy.PUBLIC,
+        )
+        self.create_collection(
+            "Confidential Collection Conflict",
+            Resource.AccessPolicy.CONFIDENTIAL,
+        )
+
+        self.assertNotIn("Collection Controlled Resource", self.list_titles())
+
+    def test_group_grant_on_collection_allows_visibility(self):
+        collection = self.create_collection(
+            "Group Restricted Collection",
+            Resource.AccessPolicy.CONFIDENTIAL,
+        )
+        group = AccessGroup.objects.create(
+            name="Collection Readers",
+            is_active=True,
+        )
+        AccessGroupMembership.objects.create(
+            group=group,
+            user=self.user,
+        )
+        AccessGrant.objects.create(
+            group=group,
+            collection=collection,
+            operation=AccessGrant.Operation.VIEW_METADATA,
+            created_by=self.admin,
+        )
+
+        self.assertIn("Collection Controlled Resource", self.list_titles())
+
+    def test_subscription_collection_permission_allows_visibility(self):
+        collection = self.create_collection(
+            "Subscription Collection",
+            Resource.AccessPolicy.SUBSCRIPTION_LIMITED,
+        )
+        plan = SubscriptionPlan.objects.create(
+            name="Collection Access Plan",
+            duration_days=30,
+            price=100,
+            is_active=True,
+        )
+        SubscriptionPlanCollection.objects.create(
+            plan=plan,
+            collection=collection,
+            operation=AccessGrant.Operation.VIEW_METADATA,
+        )
+        now = timezone.now()
+        UserSubscription.objects.create(
+            user=self.user,
+            plan=plan,
+            start_date=now - timedelta(days=1),
+            end_date=now + timedelta(days=29),
+            status=UserSubscription.Status.ACTIVE,
+        )
+
+        self.assertIn("Collection Controlled Resource", self.list_titles())
+
+class ResourceSearchTests(TestCase):
+    def setUp(self):
+        from apps.document_processing.models import OCRJob
+
+        self.OCRJob = OCRJob
+        self.client = APIClient()
+        self.admin = User.objects.create_user(
+            username="search_admin",
+            password="password123",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        self.user = User.objects.create_user(
+            username="search_user",
+            password="password123",
+            role=User.Role.USER,
+            is_active=True,
+        )
+        self.client.force_authenticate(user=self.user)
+        self.url = "/api/v1/resources/search/"
+
+    def create_resource(self, title, status=Resource.Status.PUBLISHED):
+        return Resource.objects.create(
+            title=title,
+            status=status,
+            access_policy=Resource.AccessPolicy.PUBLIC,
+            created_by=self.admin,
+        )
+
+    def create_file(self, resource):
+        content = f"search test file {resource.pk}".encode()
+        uploaded = ContentFile(content, name=f"search-{resource.pk}.pdf")
+        return ResourceFile.objects.create(
+            resource=resource,
+            file=uploaded,
+            file_type=ResourceFile.FileType.PDF,
+            size_bytes=len(content),
+            sha256=hashlib.sha256(content).hexdigest(),
+            version=1,
+            is_active=True,
+        )
+
+    def create_ocr(self, resource_file, text, status=None):
+        return self.OCRJob.objects.create(
+            resource_file=resource_file,
+            status=status or self.OCRJob.Status.COMPLETED,
+            extracted_text=text,
+            created_by=self.admin,
+        )
+
+    def grant_read(self, resource):
+        AccessGrant.objects.create(
+            user=self.user,
+            resource=resource,
+            operation=AccessGrant.Operation.READ,
+            created_by=self.admin,
+        )
+
+    def test_query_can_match_title_and_ocr_together(self):
+        resource = self.create_resource("Quantum Handbook")
+        resource_file = self.create_file(resource)
+        self.create_ocr(
+            resource_file,
+            "Atlas methods for scientific research.",
+        )
+        self.grant_read(resource)
+
+        response = self.client.get(
+            self.url,
+            {"q": "quantum atlas"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 1)
+        result = response.data["results"][0]
+        self.assertEqual(result["id"], resource.id)
+        self.assertIn("Atlas", result["snippet"])
+
+    def test_ocr_text_is_not_exposed_without_read_permission(self):
+        resource = self.create_resource("Classified Token")
+        resource_file = self.create_file(resource)
+        self.create_ocr(
+            resource_file,
+            "Classified Token appears in private OCR content.",
+        )
+
+        response = self.client.get(
+            self.url,
+            {"q": "classified token"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 1)
+        result = response.data["results"][0]
+        self.assertFalse(result["permissions"]["read"])
+        self.assertEqual(result["snippet"], "")
+
+    def test_failed_ocr_job_is_not_searchable(self):
+        resource = self.create_resource("Unrelated Resource")
+        resource_file = self.create_file(resource)
+        self.create_ocr(
+            resource_file,
+            "ghostword searchable text",
+            status=self.OCRJob.Status.FAILED,
+        )
+
+        response = self.client.get(
+            self.url,
+            {"q": "ghostword"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 0)
+
+    def test_archived_resource_is_not_searchable(self):
+        resource = self.create_resource(
+            "Archiveword Resource",
+            status=Resource.Status.ARCHIVED,
+        )
+        resource_file = self.create_file(resource)
+        self.create_ocr(resource_file, "Archiveword in OCR text.")
+        self.grant_read(resource)
+
+        response = self.client.get(
+            self.url,
+            {"q": "archiveword"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 0)
+
+    def test_diacritics_are_ignored_in_search(self):
+        resource = self.create_resource(
+            "\u06a9\u0650\u062a\u0627\u0628\u0652\u062e\u0627\u0646\u0647"
+        )
+        response = self.client.get(
+            self.url,
+            {"q": "\u06a9\u062a\u0627\u0628\u062e\u0627\u0646\u0647"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(response.data["results"][0]["id"], resource.id)
+
+    def test_half_space_is_normalized_to_space(self):
+        resource = self.create_resource(
+            "\u0646\u0631\u0645\u200c\u0627\u0641\u0632\u0627\u0631"
+        )
+        response = self.client.get(
+            self.url,
+            {"q": "\u0646\u0631\u0645 \u0627\u0641\u0632\u0627\u0631"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(response.data["results"][0]["id"], resource.id)
+
+    def test_ocr_snippet_preserves_original_text_positions(self):
+        from apps.resources.search import find_original_match
+
+        original = (
+            "\u0645\u0642\u062f\u0645\u0647 "
+            "\u0646\u064e\u0631\u0652\u0645\u200c\u0627\u0641\u0632\u0627\u0631 "
+            "\u0627\u062f\u0627\u0645\u0647 \u0645\u062a\u0646"
+        )
+        snippet = find_original_match(
+            original,
+            ["\u0646\u0631\u0645", "\u0627\u0641\u0632\u0627\u0631"],
+        )
+
+        self.assertIn(
+            "\u0646\u064e\u0631\u0652\u0645\u200c\u0627\u0641\u0632\u0627\u0631",
+            snippet,
+        )
+
+    def test_persian_and_arabic_characters_are_normalized(self):
+        resource = self.create_resource(
+            "\u0643\u062a\u0627\u0628\u062e\u0627\u0646\u0647 "
+            "\u067e\u0698\u0648\u0647\u0634\u064a"
+        )
+
+        response = self.client.get(
+            self.url,
+            {
+                "q": (
+                    "\u06a9\u062a\u0627\u0628\u062e\u0627\u0646\u0647 "
+                    "\u067e\u0698\u0648\u0647\u0634\u06cc"
+                )
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(
+            response.data["results"][0]["id"],
+            resource.id,
         )

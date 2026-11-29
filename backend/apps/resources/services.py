@@ -1,5 +1,5 @@
 from django.db import transaction
-from django.db.models import Q, Max
+from django.db.models import Exists, OuterRef, Q, Max
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -7,7 +7,7 @@ from apps.access_control.models import AccessGrant, AccessGroupMembership, Audit
 from apps.access_control.audit import record_audit_event
 from apps.subscriptions.models import UserSubscription
 
-from .models import Resource, ResourceFile
+from .models import Collection, Resource, ResourceFile
 from .validators import validate_resource_file, sha256
 
 
@@ -166,6 +166,7 @@ def replace_resource_file(*, resource_id, user, uploaded_file, source=AuditLog.S
 
         raise
 
+
 def get_accessible_resources(user):
     queryset = (
         Resource.objects
@@ -183,10 +184,51 @@ def get_accessible_resources(user):
 
     queryset = queryset.filter(status=Resource.Status.PUBLISHED)
 
-    if not authenticated:
-        return queryset.filter(
-            access_policy=Resource.AccessPolicy.PUBLIC
+    collection_policy_aliases = {}
+    policy_conditions = {}
+
+    for policy in Resource.AccessPolicy.values:
+        matching_collections = Collection.objects.filter(
+            resources=OuterRef("pk"),
+            is_active=True,
+            access_policy=policy,
         )
+        conflicting_collections = (
+            Collection.objects
+            .filter(resources=OuterRef("pk"), is_active=True)
+            .exclude(access_policy=policy)
+        )
+
+        matching_alias = f"_has_collection_policy_{policy.lower()}"
+        conflict_alias = f"_has_conflicting_policy_{policy.lower()}"
+
+        collection_policy_aliases[matching_alias] = Exists(
+            matching_collections
+        )
+        collection_policy_aliases[conflict_alias] = Exists(
+            conflicting_collections
+        )
+
+        policy_conditions[policy] = (
+            Q(access_policy=policy)
+            | Q(
+                access_policy__isnull=True,
+                **{
+                    matching_alias: True,
+                    conflict_alias: False,
+                },
+            )
+        )
+
+    queryset = queryset.alias(**collection_policy_aliases)
+
+    public_access = policy_conditions[Resource.AccessPolicy.PUBLIC]
+    registered_access = policy_conditions[
+        Resource.AccessPolicy.REGISTERED_ONLY
+    ]
+
+    if not authenticated:
+        return queryset.filter(public_access).distinct()
 
     now = timezone.now()
 
@@ -195,42 +237,65 @@ def get_accessible_resources(user):
         group__is_active=True,
     ).values("group_id")
 
-    valid_grants = AccessGrant.objects.filter(
-        operation=AccessGrant.Operation.VIEW_METADATA
-    ).filter(
-        Q(valid_from__isnull=True) | Q(valid_from__lte=now),
-        Q(valid_until__isnull=True) | Q(valid_until__gt=now),
+    valid_grants = (
+        AccessGrant.objects
+        .filter(operation=AccessGrant.Operation.VIEW_METADATA)
+        .filter(
+            Q(valid_from__isnull=True) | Q(valid_from__lte=now),
+            Q(valid_until__isnull=True) | Q(valid_until__gt=now),
+        )
+        .filter(
+            Q(resource_id=OuterRef("pk"))
+            | Q(
+                collection__resources=OuterRef("pk"),
+                collection__is_active=True,
+            )
+        )
+        .filter(
+            Q(user=user)
+            | Q(group_id__in=active_groups)
+        )
     )
 
-    grant_access = (
-        Q(access_grants__in=valid_grants.filter(user=user))
-        | Q(
-            access_grants__in=valid_grants.filter(
-                group_id__in=active_groups
+    valid_subscriptions = (
+        UserSubscription.objects
+        .filter(
+            user=user,
+            status=UserSubscription.Status.ACTIVE,
+            start_date__lte=now,
+            end_date__gt=now,
+            plan__is_active=True,
+        )
+        .filter(
+            Q(
+                plan__resource_permissions__resource_id=OuterRef("pk"),
+                plan__resource_permissions__operation=(
+                    AccessGrant.Operation.VIEW_METADATA
+                ),
+            )
+            | Q(
+                plan__collection_permissions__collection__resources=OuterRef("pk"),
+                plan__collection_permissions__collection__is_active=True,
+                plan__collection_permissions__operation=(
+                    AccessGrant.Operation.VIEW_METADATA
+                ),
             )
         )
     )
 
-    subscription_plan_ids = UserSubscription.objects.filter(
-        user=user,
-        status=UserSubscription.Status.ACTIVE,
-        start_date__lte=now,
-        end_date__gt=now,
-        plan__is_active=True,
-    ).values("plan_id")
-
-    subscription_access = Q(
-        access_policy=Resource.AccessPolicy.SUBSCRIPTION_LIMITED,
-        subscription_permissions__plan_id__in=subscription_plan_ids,
-        subscription_permissions__operation=AccessGrant.Operation.VIEW_METADATA,
+    queryset = queryset.alias(
+        _has_metadata_grant=Exists(valid_grants),
+        _has_subscription_metadata=Exists(valid_subscriptions),
     )
 
-    return (
-        queryset.filter(
-            Q(access_policy=Resource.AccessPolicy.PUBLIC)
-            | Q(access_policy=Resource.AccessPolicy.REGISTERED_ONLY)
-            | grant_access
-            | subscription_access
-        )
-        .distinct()
+    subscription_access = (
+        policy_conditions[Resource.AccessPolicy.SUBSCRIPTION_LIMITED]
+        & Q(_has_subscription_metadata=True)
     )
+
+    return queryset.filter(
+        public_access
+        | registered_access
+        | Q(_has_metadata_grant=True)
+        | subscription_access
+    ).distinct()
