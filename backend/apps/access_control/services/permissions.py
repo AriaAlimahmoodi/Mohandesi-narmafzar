@@ -1,5 +1,4 @@
-
-from django.db.models import Q
+﻿from django.db.models import Q
 from django.utils import timezone
 
 from apps.access_control.models import AccessGrant, AccessGroupMembership
@@ -7,13 +6,39 @@ from apps.resources.models import Resource
 from apps.subscriptions.models import UserSubscription
 
 
+def _active_collection_ids(resource):
+    return resource.collections.filter(
+        is_active=True
+    ).values_list("id", flat=True)
+
+
+def _effective_access_policy(resource):
+    if resource.access_policy:
+        return resource.access_policy
+
+    policies = list(
+        resource.collections.filter(
+            is_active=True
+        ).values_list(
+            "access_policy", flat=True
+        ).distinct()
+    )
+
+    if len(policies) != 1:
+        return None
+
+    return policies[0]
+
+
 def _has_valid_grant(user, resource, operation, now):
     if not getattr(user, "is_authenticated", False):
         return False
 
     grants = AccessGrant.objects.filter(
-        resource=resource,
         operation=operation,
+    ).filter(
+        Q(resource=resource)
+        | Q(collection_id__in=_active_collection_ids(resource))
     ).filter(
         Q(valid_from__isnull=True) | Q(valid_from__lte=now),
         Q(valid_until__isnull=True) | Q(valid_until__gt=now),
@@ -49,18 +74,18 @@ def can_access_resource(user, resource, operation):
 
     now = timezone.now()
 
-
-    # Management is always an explicit permission.
     if operation == AccessGrant.Operation.MANAGE_RESOURCE:
         return _has_valid_grant(user, resource, operation, now)
 
-    # Unpublished resources are restricted to preview and management.
     if resource.status != Resource.Status.PUBLISHED:
         if operation != AccessGrant.Operation.PREVIEW:
             return False
         return _has_valid_grant(user, resource, operation, now)
 
-    policy = resource.access_policy
+    policy = _effective_access_policy(resource)
+
+    if policy is None:
+        return False
 
     if (
         policy == Resource.AccessPolicy.PUBLIC
@@ -82,14 +107,23 @@ def can_access_resource(user, resource, operation):
         authenticated
         and policy == Resource.AccessPolicy.SUBSCRIPTION_LIMITED
     ):
+        active_collections = resource.collections.filter(is_active=True)
+
         return UserSubscription.objects.filter(
             user=user,
             status=UserSubscription.Status.ACTIVE,
             start_date__lte=now,
             end_date__gt=now,
             plan__is_active=True,
-            plan__resource_permissions__resource=resource,
-            plan__resource_permissions__operation=operation,
+        ).filter(
+            Q(
+                plan__resource_permissions__resource=resource,
+                plan__resource_permissions__operation=operation,
+            )
+            | Q(
+                plan__collection_permissions__collection__in=active_collections,
+                plan__collection_permissions__operation=operation,
+            )
         ).exists()
 
     return False

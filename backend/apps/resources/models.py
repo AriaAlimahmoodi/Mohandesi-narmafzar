@@ -35,6 +35,13 @@ class Category(models.Model):
         return self.name
 
 
+class Tag(models.Model):
+    name = models.CharField(max_length=100, unique=True)
+
+    def __str__(self):
+        return self.name
+
+
 class Resource(models.Model):
     class Status(models.TextChoices):
         DRAFT = "DRAFT", "Draft"
@@ -51,6 +58,11 @@ class Resource(models.Model):
     title = models.CharField(max_length=500)
     authors = models.ManyToManyField(
         Author,
+        blank=True,
+        related_name="resources",
+    )
+    tags = models.ManyToManyField(
+        Tag,
         blank=True,
         related_name="resources",
     )
@@ -77,7 +89,9 @@ class Resource(models.Model):
     access_policy = models.CharField(
         max_length=30,
         choices=AccessPolicy.choices,
-        default=AccessPolicy.PUBLIC,
+        null=True,
+        blank=True,
+        default=None,
     )
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -92,6 +106,35 @@ class Resource(models.Model):
 
     def __str__(self):
         return self.title
+
+
+class Collection(models.Model):
+    name = models.CharField(max_length=200, unique=True)
+    access_policy = models.CharField(
+        max_length=30,
+        choices=Resource.AccessPolicy.choices,
+        default=Resource.AccessPolicy.PUBLIC,
+    )
+    description = models.TextField(blank=True)
+    resources = models.ManyToManyField(
+        Resource,
+        blank=True,
+        related_name="collections",
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="created_collections",
+    )
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("name",)
+
+    def __str__(self):
+        return self.name
 
 
 class ResourceFile(models.Model):

@@ -1,3 +1,4 @@
+
 from django.db import transaction
 from django.urls import reverse
 from rest_framework import serializers
@@ -5,7 +6,14 @@ from rest_framework import serializers
 from apps.access_control.audit import record_audit_event
 from apps.access_control.models import AuditLog
 
-from .models import Author, Category, Resource, ResourceFile
+from .models import (
+    Author,
+    Category,
+    Collection,
+    Resource,
+    ResourceFile,
+    Tag,
+)
 from .services import register_resource, replace_resource_file
 
 
@@ -19,6 +27,42 @@ class CategorySerializer(serializers.ModelSerializer):
     class Meta:
         model = Category
         fields = ("id", "name", "parent")
+
+
+class TagSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Tag
+        fields = ("id", "name")
+
+
+class CollectionSerializer(serializers.ModelSerializer):
+    resource_ids = serializers.PrimaryKeyRelatedField(
+        many=True,
+        source="resources",
+        queryset=Resource.objects.all(),
+        write_only=True,
+        required=False,
+    )
+
+    class Meta:
+        model = Collection
+        fields = (
+            "id",
+            "name",
+            "access_policy",
+            "description",
+            "resource_ids",
+            "is_active",
+            "created_by",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = (
+            "id",
+            "created_by",
+            "created_at",
+            "updated_at",
+        )
 
 
 class ResourceFileSerializer(serializers.ModelSerializer):
@@ -65,6 +109,16 @@ class ResourceSerializer(serializers.ModelSerializer):
         required=False,
     )
 
+    tags = TagSerializer(many=True, read_only=True)
+
+    tag_ids = serializers.PrimaryKeyRelatedField(
+        many=True,
+        source="tags",
+        queryset=Tag.objects.all(),
+        write_only=True,
+        required=False,
+    )
+
     category = CategorySerializer(read_only=True)
 
     category_id = serializers.PrimaryKeyRelatedField(
@@ -76,7 +130,11 @@ class ResourceSerializer(serializers.ModelSerializer):
     )
 
     files = ResourceFileSerializer(many=True, read_only=True)
-    file = serializers.FileField(write_only=True, required=False)
+
+    file = serializers.FileField(
+        write_only=True,
+        required=False,
+    )
 
     class Meta:
         model = Resource
@@ -85,6 +143,8 @@ class ResourceSerializer(serializers.ModelSerializer):
             "title",
             "authors",
             "author_ids",
+            "tags",
+            "tag_ids",
             "publisher",
             "publication_year",
             "language",
@@ -108,9 +168,11 @@ class ResourceSerializer(serializers.ModelSerializer):
             "files",
         )
 
+    @transaction.atomic
     def create(self, validated_data):
         uploaded = validated_data.pop("file", None)
         authors = validated_data.pop("authors", [])
+        tags = validated_data.pop("tags", [])
 
         if not uploaded:
             raise serializers.ValidationError({
@@ -124,6 +186,7 @@ class ResourceSerializer(serializers.ModelSerializer):
         )
 
         resource.authors.set(authors)
+        resource.tags.set(tags)
 
         return resource
 
@@ -134,6 +197,7 @@ class ResourceSerializer(serializers.ModelSerializer):
 
         uploaded = validated_data.pop("file", None)
         authors = validated_data.pop("authors", None)
+        tags = validated_data.pop("tags", None)
 
         for key, value in validated_data.items():
             setattr(instance, key, value)
@@ -142,6 +206,9 @@ class ResourceSerializer(serializers.ModelSerializer):
 
         if authors is not None:
             instance.authors.set(authors)
+
+        if tags is not None:
+            instance.tags.set(tags)
 
         if previous_status != instance.status:
             record_audit_event(

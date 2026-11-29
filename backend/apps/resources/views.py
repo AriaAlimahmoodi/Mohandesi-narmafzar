@@ -9,12 +9,14 @@ from .services import get_accessible_resources
 from apps.access_control.models import AccessGrant
 from apps.access_control.services.permissions import can_access_resource
 
-from .models import Author, Category, Resource, ResourceFile
+from .models import Author, Category, Collection, Resource, ResourceFile, Tag
 from .permissions import ResourceAccessPermission
 from .serializers import (
     AuthorSerializer,
     CategorySerializer,
+    CollectionSerializer,
     ResourceSerializer,
+    TagSerializer,
 )
 
 class AuthorListCreateView(generics.ListCreateAPIView):
@@ -110,3 +112,71 @@ class ResourceFileDownloadView(APIView):
                 "application/octet-stream",
             ),
         )
+
+
+class TagListCreateView(generics.ListCreateAPIView):
+    queryset = Tag.objects.all().order_by("name")
+    serializer_class = TagSerializer
+    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+
+    def perform_create(self, serializer):
+        if not self.request.user.is_librarian():
+            self.permission_denied(self.request)
+        serializer.save()
+
+
+class TagDetailView(generics.RetrieveUpdateDestroyAPIView):
+    queryset = Tag.objects.all()
+    serializer_class = TagSerializer
+    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+
+    def check_permissions(self, request):
+        if request.method not in permissions.SAFE_METHODS:
+            if not request.user.is_authenticated or not request.user.is_librarian():
+                self.permission_denied(request)
+        super().check_permissions(request)
+
+
+class CollectionListCreateView(generics.ListCreateAPIView):
+    serializer_class = CollectionSerializer
+    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+
+    def get_queryset(self):
+        queryset = Collection.objects.select_related("created_by").prefetch_related("resources")
+        if self.request.user.is_authenticated and self.request.user.is_librarian():
+            return queryset
+        return queryset.filter(is_active=True)
+
+    def perform_create(self, serializer):
+        if not self.request.user.is_librarian():
+            self.permission_denied(self.request)
+        serializer.save(created_by=self.request.user)
+
+
+class CollectionDetailView(generics.RetrieveUpdateDestroyAPIView):
+    serializer_class = CollectionSerializer
+    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+
+    def get_queryset(self):
+        queryset = Collection.objects.select_related("created_by").prefetch_related("resources")
+        if self.request.user.is_authenticated and self.request.user.is_librarian():
+            return queryset
+        return queryset.filter(is_active=True)
+
+    def check_permissions(self, request):
+        if request.method not in permissions.SAFE_METHODS:
+            if not request.user.is_authenticated or not request.user.is_librarian():
+                self.permission_denied(request)
+        super().check_permissions(request)
+
+
+class CategoryDetailView(generics.RetrieveUpdateDestroyAPIView):
+    queryset = Category.objects.all()
+    serializer_class = CategorySerializer
+    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+
+    def check_permissions(self, request):
+        if request.method not in permissions.SAFE_METHODS:
+            if not request.user.is_authenticated or not request.user.is_librarian():
+                self.permission_denied(request)
+        super().check_permissions(request)

@@ -3,6 +3,7 @@ from rest_framework import serializers
 
 from apps.access_control.models import AccessGrant, AccessGroup
 from apps.identity.models import User
+from apps.resources.models import Collection, Resource
 
 
 class AccessGroupSerializer(serializers.ModelSerializer):
@@ -35,7 +36,16 @@ class AccessGrantSerializer(serializers.ModelSerializer):
         required=False,
         allow_null=True,
     )
-    validators = []
+    resource = serializers.PrimaryKeyRelatedField(
+        queryset=Resource.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+    collection = serializers.PrimaryKeyRelatedField(
+        queryset=Collection.objects.all(),
+        required=False,
+        allow_null=True,
+    )
 
     class Meta:
         model = AccessGrant
@@ -44,6 +54,7 @@ class AccessGrantSerializer(serializers.ModelSerializer):
             "user",
             "group",
             "resource",
+            "collection",
             "operation",
             "valid_from",
             "valid_until",
@@ -54,18 +65,23 @@ class AccessGrantSerializer(serializers.ModelSerializer):
         validators = []
 
     def validate(self, attrs):
-        user = attrs.get(
-            "user",
-            getattr(self.instance, "user", None),
-        )
-        group = attrs.get(
-            "group",
-            getattr(self.instance, "group", None),
-        )
+        user = attrs.get("user", getattr(self.instance, "user", None))
+        group = attrs.get("group", getattr(self.instance, "group", None))
 
-        if bool(user) == bool(group):
+        if (user is None) == (group is None):
             raise serializers.ValidationError(
                 "دقیقاً یکی از user یا group باید مشخص شود."
+            )
+
+        resource = attrs.get("resource", getattr(self.instance, "resource", None))
+        collection = attrs.get(
+            "collection",
+            getattr(self.instance, "collection", None),
+        )
+
+        if (resource is None) == (collection is None):
+            raise serializers.ValidationError(
+                "دقیقاً یکی از resource یا collection باید مشخص شود."
             )
 
         valid_from = attrs.get(
@@ -82,21 +98,21 @@ class AccessGrantSerializer(serializers.ModelSerializer):
                 "زمان پایان اعتبار باید بعد از زمان شروع باشد."
             )
 
-        resource = attrs.get(
-            "resource",
-            getattr(self.instance, "resource", None),
-        )
         operation = attrs.get(
             "operation",
             getattr(self.instance, "operation", None),
         )
 
-        existing = AccessGrant.objects.filter(
-            resource=resource,
-            operation=operation,
-        )
+        existing = AccessGrant.objects.filter(operation=operation)
+        if self.instance:
+            existing = existing.exclude(pk=self.instance.pk)
 
-        if user:
+        if resource is not None:
+            existing = existing.filter(resource=resource)
+        else:
+            existing = existing.filter(collection=collection)
+
+        if user is not None:
             existing = existing.filter(user=user)
         else:
             existing = existing.filter(group=group)

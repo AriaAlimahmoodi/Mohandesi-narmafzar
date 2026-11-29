@@ -3,8 +3,12 @@ from datetime import timedelta
 from django.utils import timezone
 from rest_framework import serializers
 
-from apps.access_control.models import AccessGrant, SubscriptionPlanResource
-from apps.resources.models import Resource
+from apps.access_control.models import (
+    AccessGrant,
+    SubscriptionPlanCollection,
+    SubscriptionPlanResource,
+)
+from apps.resources.models import Collection, Resource
 
 from .models import SubscriptionPlan, UserSubscription
 
@@ -51,14 +55,70 @@ class AdminPlanResourceSerializer(serializers.ModelSerializer):
                 "operation": "Management cannot be granted by subscription."
             })
 
-        if resource and (
-            resource.status != Resource.Status.PUBLISHED
-            or resource.access_policy
+        if resource:
+            if resource.status != Resource.Status.PUBLISHED:
+                raise serializers.ValidationError({
+                    "resource": "Only published resources can be assigned."
+                })
+
+            if resource.access_policy:
+                effective_policy = resource.access_policy
+            else:
+                policies = list(
+                    resource.collections.filter(
+                        is_active=True
+                    ).values_list(
+                        "access_policy", flat=True
+                    ).distinct()
+                )
+                effective_policy = (
+                    policies[0] if len(policies) == 1 else None
+                )
+
+            if effective_policy != Resource.AccessPolicy.SUBSCRIPTION_LIMITED:
+                raise serializers.ValidationError({
+                    "resource": (
+                        "The resource must have an effective "
+                        "subscription-limited access policy."
+                    )
+                })
+
+        return attrs
+
+
+class AdminPlanCollectionSerializer(serializers.ModelSerializer):
+    collection_name = serializers.CharField(
+        source="collection.name", read_only=True
+    )
+
+    class Meta:
+        model = SubscriptionPlanCollection
+        fields = (
+            "id", "plan", "collection", "collection_name", "operation",
+        )
+        read_only_fields = ("id", "collection_name")
+
+    def validate(self, attrs):
+        collection = attrs.get(
+            "collection", getattr(self.instance, "collection", None)
+        )
+        operation = attrs.get(
+            "operation", getattr(self.instance, "operation", None)
+        )
+
+        if operation == AccessGrant.Operation.MANAGE_RESOURCE:
+            raise serializers.ValidationError({
+                "operation": "Management cannot be granted by subscription."
+            })
+
+        if collection and (
+            not collection.is_active
+            or collection.access_policy
             != Resource.AccessPolicy.SUBSCRIPTION_LIMITED
         ):
             raise serializers.ValidationError({
-                "resource": (
-                    "Only published subscription-limited resources "
+                "collection": (
+                    "Only active subscription-limited collections "
                     "can be assigned to a plan."
                 )
             })

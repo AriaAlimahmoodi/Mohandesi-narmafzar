@@ -74,13 +74,14 @@ class AccessGrantListCreateView(generics.ListCreateAPIView):
     def get_queryset(self):
         queryset = (
             AccessGrant.objects
-            .select_related("user", "group", "resource", "created_by")
+            .select_related("user", "group", "resource", "collection", "created_by")
             .order_by("-created_at")
         )
 
         user_id = self.request.query_params.get("user")
         group_id = self.request.query_params.get("group")
         resource_id = self.request.query_params.get("resource")
+        collection_id = self.request.query_params.get("collection")
 
         if user_id:
             queryset = queryset.filter(user_id=user_id)
@@ -90,6 +91,9 @@ class AccessGrantListCreateView(generics.ListCreateAPIView):
 
         if resource_id:
             queryset = queryset.filter(resource_id=resource_id)
+
+        if collection_id:
+            queryset = queryset.filter(collection_id=collection_id)
 
         return queryset
 
@@ -102,6 +106,7 @@ class AccessGrantDetailView(generics.RetrieveDestroyAPIView):
         "user",
         "group",
         "resource",
+        "collection",
         "created_by",
     )
     serializer_class = AccessGrantSerializer

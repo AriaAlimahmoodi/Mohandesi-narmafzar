@@ -95,6 +95,7 @@ class AccessGroupMembershipAdmin(admin.ModelAdmin):
 class AccessGrantAdmin(admin.ModelAdmin):
     list_display = (
         "resource",
+        "collection",
         "user",
         "group",
         "operation",
@@ -112,6 +113,7 @@ class AccessGrantAdmin(admin.ModelAdmin):
 
     search_fields = (
         "resource__title",
+        "collection__name",
         "user__username",
         "user__email",
         "user__display_name",
@@ -121,6 +123,7 @@ class AccessGrantAdmin(admin.ModelAdmin):
 
     list_select_related = (
         "resource",
+        "collection",
         "user",
         "group",
         "created_by",

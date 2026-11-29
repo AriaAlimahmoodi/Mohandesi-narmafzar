@@ -10,9 +10,10 @@ from rest_framework.views import APIView
 
 from apps.access_control.api_permissions import IsSuperAdmin
 from apps.access_control.audit import record_audit_event
-from apps.access_control.models import SubscriptionPlanResource
+from apps.access_control.models import SubscriptionPlanCollection, SubscriptionPlanResource
 
 from .admin_serializers import (
+    AdminPlanCollectionSerializer,
     AdminPlanResourceSerializer,
     AdminSubscriptionPlanSerializer,
     AdminUserSubscriptionCreateSerializer,
@@ -153,6 +154,53 @@ class AdminPlanResourceDeleteView(generics.DestroyAPIView):
         )
         instance.delete()
 
+
+
+class AdminPlanCollectionListCreateView(generics.ListCreateAPIView):
+    serializer_class = AdminPlanCollectionSerializer
+    permission_classes = [IsSuperAdmin]
+
+    def get_queryset(self):
+        queryset = SubscriptionPlanCollection.objects.select_related(
+            "plan", "collection"
+        )
+        plan_id = self.request.query_params.get("plan")
+        collection_id = self.request.query_params.get("collection")
+        if plan_id:
+            queryset = queryset.filter(plan_id=plan_id)
+        if collection_id:
+            queryset = queryset.filter(collection_id=collection_id)
+        return queryset
+
+    def perform_create(self, serializer):
+        mapping = serializer.save()
+        record_audit_event(
+            actor=self.request.user,
+            action="SUBSCRIPTION_COLLECTION_ASSIGNED",
+            target_type="SubscriptionPlanCollection",
+            target_id=mapping.pk,
+            target_label=f"{mapping.plan} - {mapping.collection}",
+            source="API",
+        )
+
+
+class AdminPlanCollectionDeleteView(generics.DestroyAPIView):
+    serializer_class = AdminPlanCollectionSerializer
+    permission_classes = [IsSuperAdmin]
+    queryset = SubscriptionPlanCollection.objects.select_related(
+        "plan", "collection"
+    )
+
+    def perform_destroy(self, instance):
+        record_audit_event(
+            actor=self.request.user,
+            action="SUBSCRIPTION_COLLECTION_REMOVED",
+            target_type="SubscriptionPlanCollection",
+            target_id=instance.pk,
+            target_label=f"{instance.plan} - {instance.collection}",
+            source="API",
+        )
+        instance.delete()
 
 class AdminSubscriptionListCreateView(generics.ListCreateAPIView):
     permission_classes = [IsSuperAdmin]

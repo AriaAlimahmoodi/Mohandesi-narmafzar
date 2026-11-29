@@ -6,6 +6,8 @@ from .views import (
     CancelSubscriptionView,
     AdminSubscriptionPlanListCreateView,
     AdminSubscriptionPlanDetailView,
+    AdminPlanCollectionListCreateView,
+    AdminPlanCollectionDeleteView,
     AdminPlanResourceListCreateView,
     AdminPlanResourceDeleteView,
     AdminSubscriptionListCreateView,
@@ -58,4 +60,6 @@ urlpatterns = [
         AdminSubscriptionActionView.as_view(),
         name="admin-subscription-action",
     ),
+    path("admin/subscription-plan-collections/", AdminPlanCollectionListCreateView.as_view(), name="admin-subscription-plan-collection-list"),
+    path("admin/subscription-plan-collections/<int:pk>/", AdminPlanCollectionDeleteView.as_view(), name="admin-subscription-plan-collection-delete"),
 ]

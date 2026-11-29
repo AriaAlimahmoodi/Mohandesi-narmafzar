@@ -8,7 +8,7 @@ from rest_framework.exceptions import ValidationError as DRFValidationError
 from apps.document_processing.models import OCRJob
 from apps.access_control.models import AuditLog
 from apps.access_control.audit import record_audit_event
-from .models import Author, Category, Resource, ResourceFile
+from .models import Author, Category, Collection, Resource, ResourceFile, Tag
 from .services import replace_resource_file
 from .validators import validate_resource_file, sha256 as calculate_sha256
 
@@ -172,7 +172,7 @@ class ResourceAdmin(admin.ModelAdmin):
 )
 
     search_fields = ("title", "publisher", "isbn", "keywords")
-    filter_horizontal = ("authors",)
+    filter_horizontal = ("authors", "tags")
 
     def save_model(self, request, obj, form, change):
         previous_values = None
@@ -302,3 +302,62 @@ class ResourceFileAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(Tag)
+class TagAdmin(admin.ModelAdmin):
+    list_display = ("name",)
+    search_fields = ("name",)
+
+
+@admin.register(Collection)
+class CollectionAdmin(admin.ModelAdmin):
+    list_display = ("name", "access_policy", "is_active", "created_by", "created_at")
+    list_filter = ("access_policy", "is_active")
+    search_fields = ("name", "description")
+    filter_horizontal = ("resources",)
+    readonly_fields = ("created_at", "updated_at")
+
+    def save_model(self, request, obj, form, change):
+        previous_policy = None
+        if change:
+            previous_policy = Collection.objects.filter(pk=obj.pk).values_list(
+                "access_policy", flat=True
+            ).first()
+
+        super().save_model(request, obj, form, change)
+
+        if not change:
+            record_audit_event(
+                actor=request.user,
+                action="COLLECTION_CREATED",
+                target_type="Collection",
+                target_id=obj.pk,
+                target_label=obj.name,
+                source=AuditLog.Source.ADMIN,
+            )
+        elif previous_policy != obj.access_policy:
+            record_audit_event(
+                actor=request.user,
+                action="COLLECTION_ACCESS_POLICY_CHANGED",
+                target_type="Collection",
+                target_id=obj.pk,
+                target_label=obj.name,
+                source=AuditLog.Source.ADMIN,
+                details={
+                    "previous_policy": previous_policy,
+                    "new_policy": obj.access_policy,
+                },
+            )
+
+    def delete_model(self, request, obj):
+        collection_id, collection_name = obj.pk, obj.name
+        super().delete_model(request, obj)
+        record_audit_event(
+            actor=request.user,
+            action="COLLECTION_DELETED",
+            target_type="Collection",
+            target_id=collection_id,
+            target_label=collection_name,
+            source=AuditLog.Source.ADMIN,
+        )
