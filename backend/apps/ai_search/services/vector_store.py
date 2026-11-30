@@ -41,13 +41,14 @@ class QdrantService:
             ],
         )
 
-    def search(self, vector, limit=5, query_filter=None):
+    def search(self, vector, limit=5, query_filter=None, offset=0):
         return self.client.query_points(
             collection_name=COLLECTION_NAME,
             query=vector,
             limit=limit,
+            offset=offset,
             query_filter=query_filter,
-            with_payload=True,
+            with_payload=False,
         ).points
 
     def delete_point(self, point_id):

@@ -74,10 +74,17 @@ class QdrantServiceTests(SimpleTestCase):
         )
 
         service = QdrantService()
-        result = service.search([0.1, 0.2, 0.3])
+        result = service.search([0.1, 0.2, 0.3], limit=20, offset=40)
 
         self.assertEqual(result, expected_points)
-        client.query_points.assert_called_once()
+        client.query_points.assert_called_once_with(
+            collection_name=COLLECTION_NAME,
+            query=[0.1, 0.2, 0.3],
+            limit=20,
+            offset=40,
+            query_filter=None,
+            with_payload=False,
+        )
 
     @patch("apps.ai_search.services.vector_store.QdrantClient")
     def test_delete_point(self, mock_client_class):
