@@ -105,6 +105,10 @@ class ResourceVersionConflict(APIException):
     default_code = "resource_version_conflict"
 
 
+class ResourceLifecycleSerializer(serializers.Serializer):
+    expected_updated_at = serializers.DateTimeField(required=True)
+
+
 class ResourceSerializer(serializers.ModelSerializer):
     authors = AuthorSerializer(many=True, read_only=True)
 
@@ -177,10 +181,20 @@ class ResourceSerializer(serializers.ModelSerializer):
         )
         read_only_fields = (
             "id",
+            "status",
             "created_at",
             "updated_at",
             "files",
         )
+
+    def validate(self, attrs):
+        if "status" in self.initial_data:
+            raise serializers.ValidationError({
+                "status": (
+                    "Change resource status through the publish or archive endpoint."
+                )
+            })
+        return attrs
 
     @transaction.atomic
     def create(self, validated_data):

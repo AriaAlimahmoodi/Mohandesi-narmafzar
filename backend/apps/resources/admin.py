@@ -1,6 +1,7 @@
 
 from django import forms
 from django.contrib import admin
+from django.contrib import messages
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import OuterRef, Subquery
 from rest_framework.exceptions import ValidationError as DRFValidationError
@@ -9,7 +10,12 @@ from apps.document_processing.models import OCRJob
 from apps.access_control.models import AuditLog
 from apps.access_control.audit import record_audit_event
 from .models import Author, Category, Collection, Resource, ResourceActivity, ResourceFile, Tag
-from .services import replace_resource_file
+from .services import (
+    archive_resource,
+    delete_resource,
+    publish_resource,
+    replace_resource_file,
+)
 from .validators import validate_resource_file, sha256 as calculate_sha256
 
 
@@ -139,6 +145,28 @@ class ResourceOCRStatusFilter(admin.SimpleListFilter):
 
         return queryset
 
+
+class ResourceIndexingStatusFilter(admin.SimpleListFilter):
+    title = "Vector indexing status"
+    parameter_name = "indexing_status"
+
+    def lookups(self, request, model_admin):
+        return tuple(OCRJob.IndexingStatus.choices) + (("NO_JOB", "No job"),)
+
+    def queryset(self, request, queryset):
+        latest_indexing_status = OCRJob.objects.filter(
+            resource_file__resource_id=OuterRef("pk"),
+            resource_file__is_active=True,
+        ).order_by("-created_at", "-pk").values("indexing_status")[:1]
+        queryset = queryset.annotate(
+            _latest_indexing_status=Subquery(latest_indexing_status)
+        )
+        if self.value() == "NO_JOB":
+            return queryset.filter(_latest_indexing_status__isnull=True)
+        if self.value():
+            return queryset.filter(_latest_indexing_status=self.value())
+        return queryset
+
 @admin.register(Author)
 class AuthorAdmin(admin.ModelAdmin):
     list_display = ("name", "normalized_name")
@@ -165,14 +193,73 @@ class ResourceAdmin(admin.ModelAdmin):
     )
 
     list_filter = (
-    "status",
-    "access_policy",
-    ResourceFileTypeFilter,
-    ResourceOCRStatusFilter,
-)
+        "status",
+        "access_policy",
+        "category",
+        "language",
+        "publication_year",
+        "publication_year_calendar",
+        ResourceFileTypeFilter,
+        ResourceOCRStatusFilter,
+        ResourceIndexingStatusFilter,
+    )
 
-    search_fields = ("title", "publisher", "isbn", "keywords")
+    search_fields = (
+        "title", "publisher", "isbn", "keywords", "authors__name"
+    )
     filter_horizontal = ("authors", "tags")
+    readonly_fields = ("status",)
+    actions = ("publish_selected_resources", "archive_selected_resources")
+
+    @admin.action(description="Publish selected draft resources")
+    def publish_selected_resources(self, request, queryset):
+        succeeded = 0
+        for resource in queryset:
+            try:
+                publish_resource(
+                    resource_id=resource.pk,
+                    user=request.user,
+                    expected_updated_at=resource.updated_at,
+                    source=AuditLog.Source.ADMIN,
+                )
+                succeeded += 1
+            except DRFValidationError as exc:
+                self.message_user(
+                    request,
+                    f"{resource.title}: {exc.detail}",
+                    level=messages.ERROR,
+                )
+        if succeeded:
+            self.message_user(
+                request,
+                f"Published {succeeded} resource(s).",
+                level=messages.SUCCESS,
+            )
+
+    @admin.action(description="Archive selected published resources")
+    def archive_selected_resources(self, request, queryset):
+        succeeded = 0
+        for resource in queryset:
+            try:
+                archive_resource(
+                    resource_id=resource.pk,
+                    user=request.user,
+                    expected_updated_at=resource.updated_at,
+                    source=AuditLog.Source.ADMIN,
+                )
+                succeeded += 1
+            except DRFValidationError as exc:
+                self.message_user(
+                    request,
+                    f"{resource.title}: {exc.detail}",
+                    level=messages.ERROR,
+                )
+        if succeeded:
+            self.message_user(
+                request,
+                f"Archived {succeeded} resource(s).",
+                level=messages.SUCCESS,
+            )
 
     def save_model(self, request, obj, form, change):
         previous_values = None
@@ -238,32 +325,17 @@ class ResourceAdmin(admin.ModelAdmin):
             except DRFValidationError as exc:
                 raise DjangoValidationError(exc.detail)
     def delete_model(self, request, obj):
-        resource_id = obj.pk
-        resource_title = obj.title
-
-        super().delete_model(request, obj)
-
-        record_audit_event(
-            actor=request.user,
-            action="RESOURCE_DELETED",
-            target_type="Resource",
-            target_id=resource_id,
-            target_label=resource_title,
+        delete_resource(
+            resource_id=obj.pk,
+            user=request.user,
             source=AuditLog.Source.ADMIN,
         )
 
     def delete_queryset(self, request, queryset):
-        resources = list(queryset.values_list("pk", "title"))
-
-        super().delete_queryset(request, queryset)
-
-        for resource_id, resource_title in resources:
-            record_audit_event(
-                actor=request.user,
-                action="RESOURCE_DELETED",
-                target_type="Resource",
-                target_id=resource_id,
-                target_label=resource_title,
+        for resource_id in queryset.values_list("pk", flat=True):
+            delete_resource(
+                resource_id=resource_id,
+                user=request.user,
                 source=AuditLog.Source.ADMIN,
             )
 

@@ -10,6 +10,9 @@ from .views import (
     CollectionDetailView,
     ResourceListCreateView,
     ResourceDetailView,
+    ResourcePublishView,
+    ResourceArchiveView,
+    BulkResourceRegistrationView,
     ResourceFileDownloadView,
     ResourceSearchView,
 )
@@ -23,7 +26,10 @@ urlpatterns = [
     path("collections/", CollectionListCreateView.as_view(), name="collection-list"),
     path("collections/<int:pk>/", CollectionDetailView.as_view(), name="collection-detail"),
     path("resources/", ResourceListCreateView.as_view(), name="resource-list"),
+    path("resources/bulk/", BulkResourceRegistrationView.as_view(), name="resource-bulk-register"),
     path("resources/search/", ResourceSearchView.as_view(), name="resource-search"),
+    path("resources/<int:pk>/publish/", ResourcePublishView.as_view(), name="resource-publish"),
+    path("resources/<int:pk>/archive/", ResourceArchiveView.as_view(), name="resource-archive"),
     path("resources/<int:pk>/", ResourceDetailView.as_view(), name="resource-detail"),
     path(
         "resources/<int:resource_id>/files/<int:file_id>/download/",

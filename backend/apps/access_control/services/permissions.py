@@ -75,6 +75,12 @@ def can_access_resource(user, resource, operation):
     now = timezone.now()
 
     if operation == AccessGrant.Operation.MANAGE_RESOURCE:
+        if (
+            authenticated
+            and getattr(user, "is_librarian", lambda: False)()
+            and resource.created_by_id == user.pk
+        ):
+            return True
         return _has_valid_grant(user, resource, operation, now)
 
     if resource.status != Resource.Status.PUBLISHED:

@@ -1,6 +1,9 @@
 import hashlib
 import io
+import json
 import re
+import tempfile
+import uuid
 import zipfile
 from datetime import timedelta
 from django.utils import timezone
@@ -12,12 +15,14 @@ from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from rest_framework import serializers
 from rest_framework.test import APIClient
 from rest_framework.test import APIRequestFactory
 from apps.resources.serializers import ResourceSerializer
+from apps.ai_search.models import ResourceChunk
+from apps.document_processing.models import OCRJob
 
 from apps.access_control.models import (
     AuditLog,
@@ -220,6 +225,286 @@ class ResourceAccessTests(TestCase):
         self.assertIn("expected_updated_at", response.data)
         self.resource.refresh_from_db()
         self.assertEqual(self.resource.title, "Test Resource")
+
+
+class ResourceLifecycleTests(TestCase):
+    def setUp(self):
+        self.temp_media = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_media.cleanup)
+        self.media_settings = override_settings(MEDIA_ROOT=self.temp_media.name)
+        self.media_settings.enable()
+        self.addCleanup(self.media_settings.disable)
+        self.client = APIClient()
+        self.librarian = User.objects.create_user(
+            username="lifecycle_librarian",
+            password="password123",
+            role=User.Role.LIBRARIAN,
+        )
+        self.user = User.objects.create_user(
+            username="lifecycle_user",
+            password="password123",
+            role=User.Role.USER,
+        )
+
+    def create_resource(self, *, status=Resource.Status.DRAFT, user=None):
+        return Resource.objects.create(
+            title="Lifecycle resource",
+            status=status,
+            access_policy=Resource.AccessPolicy.PUBLIC,
+            created_by=user or self.librarian,
+        )
+
+    def add_valid_pdf(self, resource):
+        content = b"%PDF-1.7\nvalidated publication file"
+        return ResourceFile.objects.create(
+            resource=resource,
+            file=ContentFile(content, name="publishable.pdf"),
+            file_type=ResourceFile.FileType.PDF,
+            size_bytes=len(content),
+            sha256=hashlib.sha256(content).hexdigest(),
+            version=1,
+            is_active=True,
+            uploaded_by=self.librarian,
+        )
+
+    def test_librarian_can_list_and_retrieve_owned_draft(self):
+        resource = self.create_resource()
+        self.client.force_authenticate(user=self.librarian)
+
+        list_response = self.client.get("/api/v1/resources/")
+        detail_response = self.client.get(
+            f"/api/v1/resources/{resource.pk}/"
+        )
+
+        self.assertEqual(list_response.status_code, 200)
+        self.assertIn(resource.pk, [item["id"] for item in list_response.data])
+        self.assertEqual(detail_response.status_code, 200)
+
+    def test_regular_user_does_not_see_or_retrieve_draft(self):
+        resource = self.create_resource()
+        self.client.force_authenticate(user=self.user)
+
+        list_response = self.client.get("/api/v1/resources/")
+        detail_response = self.client.get(
+            f"/api/v1/resources/{resource.pk}/"
+        )
+
+        self.assertEqual(list_response.status_code, 200)
+        self.assertNotIn(resource.pk, [item["id"] for item in list_response.data])
+        self.assertEqual(detail_response.status_code, 404)
+
+    def test_generic_update_cannot_change_resource_status(self):
+        resource = self.create_resource()
+        self.client.force_authenticate(user=self.librarian)
+
+        response = self.client.patch(
+            f"/api/v1/resources/{resource.pk}/",
+            {
+                "status": Resource.Status.PUBLISHED,
+                "expected_updated_at": resource.updated_at.isoformat(),
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("status", response.data)
+        resource.refresh_from_db()
+        self.assertEqual(resource.status, Resource.Status.DRAFT)
+
+        create_response = self.client.post(
+            "/api/v1/resources/",
+            {
+                "title": "Unsafe published create",
+                "status": Resource.Status.PUBLISHED,
+                "access_policy": Resource.AccessPolicy.PUBLIC,
+                "file": SimpleUploadedFile(
+                    "unsafe.pdf", b"%PDF-1.7\nunsafe create"
+                ),
+            },
+            format="multipart",
+        )
+        self.assertEqual(create_response.status_code, 400)
+        self.assertIn("status", create_response.data)
+
+    def test_publish_requires_valid_policy_and_active_file(self):
+        resource = self.create_resource()
+        resource.access_policy = None
+        resource.save(update_fields=["access_policy"])
+        self.client.force_authenticate(user=self.librarian)
+
+        response = self.client.post(
+            f"/api/v1/resources/{resource.pk}/publish/",
+            {"expected_updated_at": resource.updated_at.isoformat()},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("file", response.data)
+        self.assertIn("access_policy", response.data)
+        resource.refresh_from_db()
+        self.assertEqual(resource.status, Resource.Status.DRAFT)
+
+    def test_publish_archive_are_audited_and_archive_is_idempotent(self):
+        resource = self.create_resource()
+        self.add_valid_pdf(resource)
+        self.client.force_authenticate(user=self.librarian)
+
+        publish_response = self.client.post(
+            f"/api/v1/resources/{resource.pk}/publish/",
+            {"expected_updated_at": resource.updated_at.isoformat()},
+            format="json",
+        )
+
+        self.assertEqual(publish_response.status_code, 200)
+        resource.refresh_from_db()
+        self.assertEqual(resource.status, Resource.Status.PUBLISHED)
+        self.assertTrue(AuditLog.objects.filter(
+            action="RESOURCE_PUBLISHED", target_id=str(resource.pk)
+        ).exists())
+
+        archive_response = self.client.post(
+            f"/api/v1/resources/{resource.pk}/archive/",
+            {"expected_updated_at": resource.updated_at.isoformat()},
+            format="json",
+        )
+        self.assertEqual(archive_response.status_code, 200)
+        resource.refresh_from_db()
+        self.assertEqual(resource.status, Resource.Status.ARCHIVED)
+        archive_audits = AuditLog.objects.filter(
+            action="RESOURCE_ARCHIVED", target_id=str(resource.pk)
+        ).count()
+
+        repeated_response = self.client.post(
+            f"/api/v1/resources/{resource.pk}/archive/",
+            {"expected_updated_at": resource.updated_at.isoformat()},
+            format="json",
+        )
+        self.assertEqual(repeated_response.status_code, 200)
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action="RESOURCE_ARCHIVED", target_id=str(resource.pk)
+            ).count(),
+            archive_audits,
+        )
+
+    def test_only_librarian_can_archive_or_publish(self):
+        resource = self.create_resource()
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.post(
+            f"/api/v1/resources/{resource.pk}/publish/",
+            {"expected_updated_at": resource.updated_at.isoformat()},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    @patch("apps.ai_search.services.vector_store.QdrantService.delete_resource_points")
+    def test_librarian_delete_cleans_related_data_and_audits(self, delete_points):
+        resource = self.create_resource()
+        resource_file = ResourceFile.objects.create(
+            resource=resource,
+            file=ContentFile(b"stored file", name="to-delete.pdf"),
+            file_type=ResourceFile.FileType.PDF,
+            size_bytes=10,
+            sha256=hashlib.sha256(b"stored file").hexdigest(),
+            version=1,
+            is_active=True,
+        )
+        job = OCRJob.objects.create(
+            resource_file=resource_file,
+            status=OCRJob.Status.COMPLETED,
+            extracted_text="Indexed text",
+            created_by=self.librarian,
+        )
+        chunk = ResourceChunk.objects.create(
+            resource_file=resource_file,
+            ocr_job=job,
+            page_number=1,
+            chunk_index=0,
+            content="Indexed text",
+            qdrant_point_id=uuid.uuid4(),
+        )
+        stored_name = resource_file.file.name
+        storage = resource_file.file.storage
+        self.assertTrue(storage.exists(stored_name))
+        self.client.force_authenticate(user=self.librarian)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.delete(
+                f"/api/v1/resources/{resource.pk}/"
+            )
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(Resource.objects.filter(pk=resource.pk).exists())
+        self.assertFalse(ResourceFile.objects.filter(pk=resource_file.pk).exists())
+        self.assertFalse(OCRJob.objects.filter(pk=job.pk).exists())
+        self.assertFalse(ResourceChunk.objects.filter(pk=chunk.pk).exists())
+        self.assertFalse(storage.exists(stored_name))
+        delete_points.assert_called_once_with(resource_file.pk)
+        audit = AuditLog.objects.get(
+            action="RESOURCE_DELETED", target_id=str(resource.pk)
+        )
+        self.assertEqual(audit.details["file_ids"], [resource_file.pk])
+
+    def test_regular_user_cannot_delete_resource(self):
+        resource = self.create_resource()
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.delete(
+            f"/api/v1/resources/{resource.pk}/"
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(Resource.objects.filter(pk=resource.pk).exists())
+
+    def test_delete_unknown_resource_returns_404(self):
+        self.client.force_authenticate(user=self.librarian)
+
+        response = self.client.delete("/api/v1/resources/999999/")
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_bulk_registration_returns_per_item_results(self):
+        self.client.force_authenticate(user=self.librarian)
+        first_file = SimpleUploadedFile(
+            "bulk-one.pdf", b"%PDF-1.7\nfirst bulk file"
+        )
+        duplicate_file = SimpleUploadedFile(
+            "bulk-two.pdf", b"%PDF-1.7\nfirst bulk file"
+        )
+        payload = {
+            "items": json.dumps([
+                {
+                    "title": "Bulk valid resource",
+                    "access_policy": Resource.AccessPolicy.PUBLIC,
+                    "file_key": "file_one",
+                },
+                {
+                    "title": "Bulk duplicate resource",
+                    "access_policy": Resource.AccessPolicy.PUBLIC,
+                    "file_key": "file_two",
+                },
+            ]),
+            "file_one": first_file,
+            "file_two": duplicate_file,
+        }
+
+        response = self.client.post(
+            "/api/v1/resources/bulk/",
+            payload,
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data["results"]), 2)
+        self.assertTrue(response.data["results"][0]["success"])
+        self.assertIsNotNone(response.data["results"][0]["resource_id"])
+        self.assertFalse(response.data["results"][1]["success"])
+        self.assertIn("file", response.data["results"][1]["error"])
+        self.assertEqual(Resource.objects.filter(
+            title__startswith="Bulk "
+        ).count(), 1)
 
 
 class ResourceListAccessTests(TestCase):
@@ -846,6 +1131,84 @@ class ResourceSearchTests(TestCase):
         result = response.data["results"][0]
         self.assertEqual(result["snippet"], "")
         self.assertIsNone(result["resource_file_id"])
+
+    def test_epub_text_search_respects_read_active_file_and_archive_status(self):
+        resource = self.create_resource("EPUB Search Source")
+        epub_bytes = b"epub content placeholder"
+        resource_file = ResourceFile.objects.create(
+            resource=resource,
+            file=ContentFile(epub_bytes, name="searchable.epub"),
+            file_type=ResourceFile.FileType.EPUB,
+            size_bytes=len(epub_bytes),
+            sha256=hashlib.sha256(epub_bytes).hexdigest(),
+            is_active=True,
+        )
+        self.create_ocr(
+            resource_file,
+            "unique epub needle with Persian Ù…ØªÙ† content",
+        )
+
+        self.create_ocr(
+            resource_file,
+            "\u0645\u062a\u0646 \u0641\u0627\u0631\u0633\u06cc عبارت جست‌وجو",
+        )
+        denied = self.client.get(self.url, {"q": "unique epub needle"})
+        self.assertEqual(denied.status_code, 200)
+        self.assertEqual(denied.data["count"], 0)
+
+        self.grant_read(resource)
+        allowed = self.client.get(self.url, {"q": "unique epub needle"})
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(allowed.data["count"], 1)
+        self.assertEqual(
+            allowed.data["results"][0]["resource_file_id"],
+            resource_file.pk,
+        )
+        self.assertIn("unique epub needle", allowed.data["results"][0]["snippet"])
+        persian = self.client.get(self.url, {"q": "\u0645\u062a\u0646"})
+        self.assertEqual(persian.data["count"], 1)
+        self.assertIn(
+            "\u0645\u062a\u0646",
+            persian.data["results"][0]["snippet"],
+        )
+
+        resource_file.is_active = False
+        resource_file.save(update_fields=["is_active"])
+        inactive = self.client.get(self.url, {"q": "unique epub needle"})
+        self.assertEqual(inactive.data["count"], 0)
+
+        resource_file.is_active = True
+        resource_file.save(update_fields=["is_active"])
+        resource.status = Resource.Status.ARCHIVED
+        resource.save(update_fields=["status"])
+        archived = self.client.get(self.url, {"q": "unique epub needle"})
+        self.assertEqual(archived.data["count"], 0)
+
+    def test_admin_can_filter_drafts_by_processing_status(self):
+        draft = self.create_resource(
+            "OCR Status Draft",
+            status=Resource.Status.DRAFT,
+        )
+        resource_file = self.create_file(draft)
+        self.create_ocr(
+            resource_file,
+            "unrelated content",
+            status=self.OCRJob.Status.PENDING,
+        )
+
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.get(
+            self.url,
+            {"status": "DRAFT", "ocr_status": "PENDING"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(response.data["results"][0]["id"], draft.pk)
+
+        self.client.force_authenticate(user=self.user)
+        denied = self.client.get(self.url, {"status": "DRAFT"})
+        self.assertEqual(denied.status_code, 400)
 
     def test_ocr_text_is_not_exposed_without_read_permission(self):
         resource = self.create_resource("Classified Token")

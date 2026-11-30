@@ -13,6 +13,7 @@ class ResourceAccessPermission(BasePermission):
 
         return bool(
             request.user.is_authenticated
+            and request.user.is_active
             and request.user.is_librarian()
         )
 
@@ -22,6 +23,10 @@ class ResourceAccessPermission(BasePermission):
                 request.user,
                 obj,
                 AccessGrant.Operation.VIEW_METADATA,
+            ) or can_access_resource(
+                request.user,
+                obj,
+                AccessGrant.Operation.MANAGE_RESOURCE,
             )
 
         return can_access_resource(

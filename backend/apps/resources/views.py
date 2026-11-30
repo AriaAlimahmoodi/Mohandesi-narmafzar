@@ -1,14 +1,16 @@
+import json
+import logging
 from pathlib import Path
 
 from django.db import transaction
 from django.http import FileResponse, Http404
 from drf_spectacular.utils import extend_schema
 from drf_spectacular.types import OpenApiTypes
-from rest_framework import generics, permissions
+from rest_framework import generics, permissions, status
+from rest_framework.exceptions import ValidationError
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from .search import search_resources
-from .services import get_accessible_resources
 from apps.access_control.audit import record_audit_event
 from apps.access_control.models import AccessGrant
 from apps.access_control.services.permissions import can_access_resource
@@ -20,8 +22,18 @@ from .serializers import (
     CategorySerializer,
     CollectionSerializer,
     ResourceSerializer,
+    ResourceLifecycleSerializer,
     TagSerializer,
 )
+from .services import (
+    archive_resource,
+    delete_resource,
+    get_accessible_resources,
+    publish_resource,
+)
+
+
+logger = logging.getLogger(__name__)
 
 class AuthorListCreateView(generics.ListCreateAPIView):
     queryset = Author.objects.all().order_by("name")
@@ -65,7 +77,7 @@ class ResourceListCreateView(generics.ListCreateAPIView):
 
 
 
-class ResourceDetailView(generics.RetrieveUpdateAPIView):
+class ResourceDetailView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = ResourceSerializer
     permission_classes = [ResourceAccessPermission]
 
@@ -86,6 +98,159 @@ class ResourceDetailView(generics.RetrieveUpdateAPIView):
             )
 
         return response
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        delete_resource(resource_id=instance.pk, user=self.request.user)
+
+
+class ResourceLifecycleView(generics.GenericAPIView):
+    serializer_class = ResourceLifecycleSerializer
+    permission_classes = [ResourceAccessPermission]
+
+    def get_queryset(self):
+        return get_accessible_resources(self.request.user)
+
+    def action_response(self, resource):
+        return Response(
+            ResourceSerializer(
+                resource,
+                context=self.get_serializer_context(),
+            ).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class ResourcePublishView(ResourceLifecycleView):
+    @transaction.atomic
+    def post(self, request, *args, **kwargs):
+        resource = self.get_object()
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        resource = publish_resource(
+            resource_id=resource.pk,
+            user=request.user,
+            expected_updated_at=serializer.validated_data[
+                "expected_updated_at"
+            ],
+        )
+        return self.action_response(resource)
+
+
+class ResourceArchiveView(ResourceLifecycleView):
+    @transaction.atomic
+    def post(self, request, *args, **kwargs):
+        resource = self.get_object()
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        resource = archive_resource(
+            resource_id=resource.pk,
+            user=request.user,
+            expected_updated_at=serializer.validated_data[
+                "expected_updated_at"
+            ],
+        )
+        return self.action_response(resource)
+
+
+class BulkResourceRegistrationView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        if not request.user.is_active or not request.user.is_librarian():
+            self.permission_denied(request)
+
+        raw_items = request.data.get("items")
+        if isinstance(raw_items, str):
+            try:
+                raw_items = json.loads(raw_items)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError({
+                    "items": "Provide items as a JSON array."
+                }) from exc
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValidationError({
+                "items": "Provide a non-empty array of registration items."
+            })
+
+        results = []
+        for index, raw_item in enumerate(raw_items):
+            if not isinstance(raw_item, dict):
+                item_result = {
+                    "index": index,
+                    "success": False,
+                    "error": "Each registration item must be an object.",
+                }
+                record_audit_event(
+                    actor=request.user,
+                    action="RESOURCE_BULK_REGISTRATION_FAILED",
+                    target_type="ResourceBatchItem",
+                    target_id=index,
+                    target_label=f"Bulk item {index}",
+                    details=item_result,
+                )
+                results.append(item_result)
+                continue
+
+            item_data = dict(raw_item)
+            file_key = item_data.pop("file_key", "")
+            uploaded_file = request.FILES.get(file_key) if file_key else None
+            item_data["file"] = uploaded_file
+            serializer = ResourceSerializer(
+                data=item_data,
+                context={"request": request},
+            )
+
+            try:
+                serializer.is_valid(raise_exception=True)
+                resource = serializer.save()
+            except ValidationError as exc:
+                item_result = {
+                    "index": index,
+                    "success": False,
+                    "error": exc.detail,
+                }
+                record_audit_event(
+                    actor=request.user,
+                    action="RESOURCE_BULK_REGISTRATION_FAILED",
+                    target_type="ResourceBatchItem",
+                    target_id=index,
+                    target_label=f"Bulk item {index}",
+                    details=item_result,
+                )
+            except Exception:
+                logger.exception("Bulk resource item %s failed", index)
+                item_result = {
+                    "index": index,
+                    "success": False,
+                    "error": "Registration failed due to an internal error.",
+                }
+                record_audit_event(
+                    actor=request.user,
+                    action="RESOURCE_BULK_REGISTRATION_FAILED",
+                    target_type="ResourceBatchItem",
+                    target_id=index,
+                    target_label=f"Bulk item {index}",
+                    details=item_result,
+                )
+            else:
+                item_result = {
+                    "index": index,
+                    "success": True,
+                    "resource_id": resource.pk,
+                }
+                record_audit_event(
+                    actor=request.user,
+                    action="RESOURCE_BULK_REGISTERED",
+                    target_type="Resource",
+                    target_id=resource.pk,
+                    target_label=resource.title,
+                    details={"item_index": index},
+                )
+
+            results.append(item_result)
+
+        return Response({"results": results}, status=status.HTTP_200_OK)
 
 
 class ResourceFileDownloadView(APIView):
