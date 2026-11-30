@@ -9,6 +9,7 @@ class OCRJobAdmin(admin.ModelAdmin):
         "id",
         "resource_file",
         "status",
+        "indexing_status",
         "language",
         "created_by",
         "created_at",
@@ -17,6 +18,7 @@ class OCRJobAdmin(admin.ModelAdmin):
 
     list_filter = (
         "status",
+        "indexing_status",
         "language",
         "created_at",
     )
@@ -25,6 +27,7 @@ class OCRJobAdmin(admin.ModelAdmin):
         "resource_file__resource__title",
         "extracted_text",
         "error_message",
+        "indexing_error",
         "created_by__username",
     )
 

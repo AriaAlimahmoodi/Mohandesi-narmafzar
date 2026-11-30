@@ -35,6 +35,8 @@ class OCRJobSerializer(serializers.ModelSerializer):
             "language",
             "extracted_text",
             "error_message",
+            "indexing_status",
+            "indexing_error",
             "created_at",
             "started_at",
             "completed_at",

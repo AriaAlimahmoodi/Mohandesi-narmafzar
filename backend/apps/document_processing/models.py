@@ -11,6 +11,12 @@ class OCRJob(models.Model):
         COMPLETED = "COMPLETED", "Completed"
         FAILED = "FAILED", "Failed"
 
+    class IndexingStatus(models.TextChoices):
+        NOT_STARTED = "NOT_STARTED", "Not started"
+        PROCESSING = "PROCESSING", "Processing"
+        COMPLETED = "COMPLETED", "Completed"
+        FAILED = "FAILED", "Failed"
+
     resource_file = models.ForeignKey(
         "resources.ResourceFile",
         on_delete=models.CASCADE,
@@ -32,6 +38,15 @@ class OCRJob(models.Model):
     extracted_text = models.TextField(blank=True)
 
     error_message = models.TextField(blank=True)
+
+    indexing_status = models.CharField(
+        max_length=20,
+        choices=IndexingStatus.choices,
+        default=IndexingStatus.NOT_STARTED,
+        db_index=True,
+    )
+
+    indexing_error = models.TextField(blank=True)
 
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
