@@ -1,322 +1,101 @@
-# Digital Library — Sprint 1 Backend
+﻿# Digital Library Backend
 
-Backend foundation for a web-based digital library. This project is being
-developed incrementally across multiple sprints.
+Django REST Framework backend for the digital library. This document covers backend behavior only. Run commands from this directory (`backend`).
 
-## Sprint 1 Features
+## Services and runtime
 
-- User registration and JWT authentication
-- User roles: Super Admin, Librarian, and Registered User
-- Current-user API endpoint
-- Author and category management
-- Digital resource registration and listing
-- PDF and EPUB file validation
-- SHA-256-based duplicate file detection
-- Basic resource access control
-- Django Admin
-- OpenAPI schema and Swagger UI
-- PostgreSQL database and Django migrations
-- Automated tests for selected Sprint 1 workflows
+Docker Compose defines:
 
-## Technology Stack
+- `web`: Django API and development server
+- `db`: PostgreSQL
+- `qdrant`: vector database for indexed resource chunks
+- `worker`: continuously processes queued PDF OCR and EPUB extraction/indexing jobs
 
-- Python
-- Django
-- Django REST Framework
-- PostgreSQL
-- Docker Compose
-- Simple JWT
-- drf-spectacular
-- pytest and pytest-django
+The API uses Ollama for embedding/chat services through `OLLAMA_BASE_URL`; Ollama is an external service and is not started by this Compose file. Uploaded files are stored under Django media storage. PostgreSQL and Qdrant data use named Compose volumes.
 
-## Requirements
+Configure `.env` from `.env.example`, including `DJANGO_SECRET_KEY` and database credentials. Start the stack with `docker compose up --build -d` and inspect it with `docker compose ps`.
 
-- Python 3.12 or newer
-- Git
-- Docker Desktop with WSL2 integration (recommended)
-- Docker Compose
+## Resource lifecycle and access
 
-A local PostgreSQL installation can also be used instead of Docker.
+Resources follow `DRAFT -> PUBLISHED -> ARCHIVED`.
 
-## Setup on Ubuntu / WSL2
+- Librarians can create resources, and can list/retrieve/manage drafts they created or have an active `MANAGE_RESOURCE` grant for.
+- Super Admin can manage resources in every lifecycle state.
+- Ordinary users see only published resources allowed by the resource access policy and grants/subscriptions. Drafts and archived resources do not appear in public search or ordinary retrieval.
+- Generic resource updates require `expected_updated_at` and cannot change `status`. Publication and archive are separate audited operations.
+- Publication requires a current version timestamp, a non-blank title, a valid access policy, and an active, readable, supported file whose type, size, and SHA-256 match its stored metadata.
+- Archive is allowed for published resources. Repeating archive is idempotent.
+- `DELETE /api/v1/resources/{id}/` permanently removes an authorized resource, its files, OCR jobs, chunks, grants, and other cascading relations. It records a `RESOURCE_DELETED` audit snapshot and attempts Qdrant cleanup before database deletion. File storage cleanup runs after transaction commit.
 
-Run the following commands from the repository root:
+Main resource endpoints:
 
-```bash
-cd backend
-```
+- `GET, POST /api/v1/resources/`
+- `GET, PATCH, PUT, DELETE /api/v1/resources/{id}/`
+- `POST /api/v1/resources/{id}/publish/`
+- `POST /api/v1/resources/{id}/archive/`
+- `GET /api/v1/resources/{id}/files/{file_id}/download/`
+- `GET /api/v1/resources/search/`
+- `POST /api/v1/resources/bulk/`
 
-Create and activate a virtual environment:
+Publish/archive requests include `expected_updated_at` in the request body. Bulk registration accepts multipart form data with an `items` JSON array. Each item names its uploaded file using `file_key`; the response reports success or a validation failure per item. Registration uses the regular serializer and file validation, including SHA-256 duplicate detection.
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-```
+## Search and management filters
 
-Install dependencies:
+Resource search supports query matching over resource metadata and readable extracted text, pagination, category/category IDs, language, file type, year or year range with calendar, access status, and sorting (`relevance`, `title`, `publication_year`, `created_at`). Query text can match title, publisher, keywords, description, authors, category, tags, and readable extracted content.
 
-```bash
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
+Authenticated Librarians and Super Admins may additionally request lifecycle status (`DRAFT`, `PUBLISHED`, `ARCHIVED`) and latest active-file `ocr_status` / `indexing_status` filters. These management filters are rejected for ordinary users. File type, category, language, year/calendar and sort validation is shared with Agentic AI retrieval. OCR text and snippets are selected only after READ permission is established.
 
-Create the environment file:
+The Django Resource admin also provides status, access policy, active file type, and OCR processing filters, with title/publisher/ISBN/keyword search.
 
-```bash
-cp .env.example .env
-```
+## Files, OCR, EPUB, and vector indexing
 
-Edit `.env` and configure the Django secret key and database credentials.
+Resource files are validated as PDF or EPUB, have SHA-256 duplicate checks and monotonically increasing versions, and allow one active file per resource. File replacement deactivates the previous version and activates the validated replacement.
 
-Do not commit `.env` to Git.
+Create an extraction job for an active file with:
 
-## Setup on Windows (PowerShell)
+`POST /api/v1/resources/{resource_file_id}/ocr/`
 
-Run the following commands from the repository root:
+The worker processes PDF text/OCR and EPUB XHTML/HTML text. EPUB extraction reads manifest documents in spine order without extracting archive paths to disk, rejects invalid archives, symbolic links, excessive entry counts, and archives expanding beyond the configured extraction limit. Extracted text is chunked and indexed using the existing Qdrant pipeline. The resource search path searches completed extraction jobs and applies the same READ permission checks to PDF and EPUB text.
 
-```powershell
-cd backend
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-Copy-Item .env.example .env
-```
+The worker claims pending jobs with database row locking. Run one job for diagnosis with `docker compose exec web python manage.py process_ocr_jobs --once`; the Compose worker normally polls continuously.
 
-Edit `.env` and configure the Django secret key and database credentials.
+## Subscriptions and audit
 
-## PostgreSQL with Docker Compose
+Subscription access checks require an active user, active plan, `ACTIVE` subscription, and a current date range. Expiration synchronization changes due `ACTIVE` records to `EXPIRED`, leaves cancelled records unchanged, and writes system audit events. It runs when subscription lists are read and can be scheduled with:
 
-Docker Compose is the recommended database setup for local development.
+`docker compose exec web python manage.py expire_subscriptions`
 
-The Compose configuration reads database settings from `.env`.
-The default host port is `5433`, mapped to PostgreSQL's container port `5432`.
+Renewal, activation and cancellation use the existing subscription endpoints and audit conventions. Access checks still enforce `end_date` even before a synchronization run.
 
-Start the database from the `backend` directory:
+API operations such as resource creation, file replacement, publication, archival, deletion, bulk registration, taxonomy updates, and subscription changes use the shared AuditLog service. Historical AI citations preserve title and excerpt snapshots.
 
-```bash
-docker compose up -d db
-```
+## AI Search
 
-Check the container:
+`POST /api/v1/ai-search/` parses the query intent and attempts vector retrieval. It applies shared Advanced Search filters, filters inactive files, checks READ before returning chunk text, and stores citations. Retrieval exceptions use Advanced Search fallback while preserving parsed filters. The response contract includes `query`, `answer`, `citations`, `results_count`, `search_mode`, `fallback_used`, `notice`, and `think`.
 
-```bash
-docker compose ps
-```
+## API documentation
 
-To inspect the resolved Compose configuration:
-
-```bash
-docker compose config
-```
-
-Make sure the database settings in `.env` match the Compose configuration.
-
-Example local development settings:
-
-```env
-POSTGRES_HOST=127.0.0.1
-POSTGRES_PORT=5433
-POSTGRES_DB=digital_library
-POSTGRES_USER=library
-POSTGRES_PASSWORD=library
-```
-
-The example credentials are for local development only. Use strong credentials
-and secure secret management outside local development.
-# اجرای پروژه با Docker
-
-## ۱. پیش‌نیازها
-
-برای اجرای پروژه به موارد زیر نیاز است:
-
-- Docker Desktop
-- فعال بودن موتور Docker با پشتیبانی WSL2
-- Git
-- دسترسی به ترمینال Ubuntu یا WSL
-
-## ۲. دریافت پروژه
-
-```bash
-git clone https://github.com/AriaAlimahmoodi/Mohandesi-narmafraz.git
-cd Mohandesi-narmafraz/backend
-```
-
-## ۳. تنظیم متغیرهای محیطی
-
-فایل نمونه تنظیمات را کپی کنید:
-
-```bash
-cp .env.example .env
-```
-
-مقادیر فایل `.env` را متناسب با محیط خود تنظیم کنید:
-
-```env
-DJANGO_DEBUG=True
-DJANGO_SECRET_KEY=your-secret-key
-DJANGO_ALLOWED_HOSTS=127.0.0.1,localhost
-POSTGRES_DB=digital_library
-POSTGRES_USER=library
-POSTGRES_PASSWORD=your-database-password
-POSTGRES_HOST=127.0.0.1
-POSTGRES_PORT=5433
-```
-
-**نکته امنیتی:** فایل `.env` شامل اطلاعات محرمانه است و نباید در Git ثبت شود. برای محیط واقعی نیز باید از Secret Key و رمز عبور امن استفاده شود.
-
-## ۴. ساخت و اجرای سرویس‌ها
-
-از پوشه `backend` اجرا کنید:
-
-```bash
-docker compose up --build -d
-```
-
-این دستور تصویر Django را می‌سازد و سرویس‌های زیر را اجرا می‌کند:
-
-- `web`: برنامه Django و API
-- `db`: پایگاه داده PostgreSQL
-
-سرویس Django پس از سالم شدن سرویس PostgreSQL اجرا می‌شود.
-
-## ۵. بررسی وضعیت سرویس‌ها
-
-```bash
-docker compose ps
-```
-
-برای مشاهده گزارش Django:
-
-```bash
-docker compose logs --tail=50 web
-```
-
-برای مشاهده گزارش PostgreSQL:
-
-```bash
-docker compose logs --tail=50 db
-```
-
-## ۶. اجرای Migrationها
-
-```bash
-docker compose exec web python manage.py migrate
-```
-
-## ۷. ساخت حساب مدیر
-
-```bash
-docker compose exec web python manage.py createsuperuser
-```
-
-مراحل وارد کردن نام کاربری، ایمیل و رمز عبور را تکمیل کنید.
-
-## ۸. دسترسی به سامانه
-
-پس از اجرای موفق سرویس‌ها:
-
-- مستندات API و Swagger: http://127.0.0.1:8000/api/docs/
-- پنل مدیریت Django: http://127.0.0.1:8000/admin/
-
-## ۹. اجرای تست‌ها
-
-```bash
-docker compose exec web pytest -q
-```
-
-برای بررسی تنظیمات Django:
-
-```bash
-docker compose exec web python manage.py check
-```
-
-## ۱۰. توقف سرویس‌ها
-
-برای متوقف کردن سرویس‌ها بدون حذف داده‌های پایگاه داده:
-
-```bash
-docker compose stop
-```
-
-برای اجرای مجدد:
-
-```bash
-docker compose start
-```
-
-برای خاموش کردن سرویس‌ها و حذف کانتینرها، بدون حذف Volume دیتابیس:
-
-```bash
-docker compose down
-```
-
-**هشدار:** از `docker compose down -v` استفاده نکنید، مگر اینکه عمداً بخواهید Volume و داده‌های پایگاه داده Docker را حذف کنید.
-
-## ۱۱. نکات توسعه
-
-- فایل‌های بارگذاری‌شده در پوشه `backend/media` نگهداری می‌شوند.
-- داده‌های PostgreSQL در Docker Volume ذخیره می‌شوند.
-- تغییرات کد و تنظیمات باید با تست‌های خودکار بررسی شوند.
-- فایل `.env`، رمزها و کلیدهای محرمانه نباید به مخزن Git ارسال شوند.
-- دستور اجرای فعلی Django از `runserver` استفاده می‌کند و برای توسعه و نمایش محلی است؛ برای استقرار Production باید سرور مناسب و تنظیمات امنیتی Production پیکربندی شوند.
-## Database Migrations
-
-After configuring the environment and starting PostgreSQL, run:
-
-```bash
-python manage.py migrate
-```
-
-Create a Django superuser:
-
-```bash
-python manage.py createsuperuser
-```
-
-## Run the Development Server
-
-```bash
-python manage.py runserver
-```
-
-The development server is available at:
-
-http://127.0.0.1:8000/
-
-## Run Tests
-
-Run the automated test suite from the `backend` directory:
-
-```bash
-python -m pytest -v
-```
-
-The current Sprint 1 tests cover selected authentication, public resource
-listing, and librarian resource registration workflows.
-
-## API Documentation
-
-When the development server is running:
+With `web` running:
 
 - Swagger UI: http://127.0.0.1:8000/api/docs/
 - OpenAPI schema: http://127.0.0.1:8000/api/schema/
+- Django admin: http://127.0.0.1:8000/admin/
 
-## Django Admin
+## Checks, migrations, and tests
 
-http://127.0.0.1:8000/admin/
+Run Django checks and migration consistency checks in the web container:
 
-Sign in using the superuser account created with `createsuperuser`.
+```bash
+docker compose exec -T web python manage.py check
+docker compose exec -T web python manage.py makemigrations --check --dry-run
+```
 
-## Current Sprint 1 Limitations
+Run focused tests or the full backend suite through Docker Compose:
 
-The following capabilities are not yet fully implemented:
+```bash
+docker compose exec -T web python manage.py test apps.resources apps.access_control
+docker compose exec -T web python manage.py test apps.ai_search apps.document_processing
+docker compose exec -T web python manage.py test
+```
 
-- Subscription lifecycle and subscription-based access
-- Advanced group-specific and confidential permission management
-- Complete resource publishing and archival workflows
-- Secure online reading and file downloading
-- File replacement and complete resource version management
-- Advanced search, filtering, and pagination
-
-These capabilities are planned for subsequent development sprints.
+Do not use `docker compose down -v` unless intentionally deleting development database and vector data.
