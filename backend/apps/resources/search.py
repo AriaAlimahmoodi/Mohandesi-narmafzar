@@ -1,7 +1,7 @@
 from difflib import get_close_matches
 
 from django.core.paginator import EmptyPage, Paginator
-from django.db.models import Exists, F, OuterRef, Q, Value, TextField
+from django.db.models import Exists, F, OuterRef, Q, Subquery, Value, TextField
 from django.db.models.functions import Lower, Replace
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -372,9 +372,54 @@ def search_resources(*, user, params):
         params, "page_size", default=10, minimum=1, maximum=100
     )
 
+    is_librarian = (
+        getattr(user, "is_authenticated", False)
+        and user.is_active
+        and user.is_librarian()
+    )
+    status_filter = str(params.get("status", "") or "").upper()
+    ocr_status_filter = str(params.get("ocr_status", "") or "").upper()
+    indexing_status_filter = str(
+        params.get("indexing_status", "") or ""
+    ).upper()
+    if (status_filter or ocr_status_filter or indexing_status_filter) and not is_librarian:
+        raise ValidationError({
+            "detail": "Processing and lifecycle filters require librarian access."
+        })
+
+    base = get_accessible_resources(user)
+    if status_filter:
+        if status_filter not in Resource.Status.values:
+            raise ValidationError({"status": "Choose a valid resource status."})
+        base = base.filter(status=status_filter)
+    else:
+        base = base.filter(status=Resource.Status.PUBLISHED)
+
+    if ocr_status_filter or indexing_status_filter:
+        valid_ocr_statuses = set(OCRJob.Status.values) | {"NO_JOB"}
+        valid_indexing_statuses = set(OCRJob.IndexingStatus.values) | {"NO_JOB"}
+        if ocr_status_filter and ocr_status_filter not in valid_ocr_statuses:
+            raise ValidationError({"ocr_status": "Choose a valid OCR status."})
+        if (
+            indexing_status_filter
+            and indexing_status_filter not in valid_indexing_statuses
+        ):
+            raise ValidationError({
+                "indexing_status": "Choose a valid indexing status."
+            })
+        latest_job = OCRJob.objects.filter(
+            resource_file__resource_id=OuterRef("pk"),
+            resource_file__is_active=True,
+        ).order_by("-created_at", "-pk")
+        base = base.annotate(
+            _latest_ocr_status=Subquery(latest_job.values("status")[:1]),
+            _latest_indexing_status=Subquery(
+                latest_job.values("indexing_status")[:1]
+            ),
+        )
+
     base = (
-        get_accessible_resources(user)
-        .filter(status=Resource.Status.PUBLISHED)
+        base
         .select_related("category")
         .prefetch_related("authors", "tags", "files")
         .distinct()
@@ -464,6 +509,25 @@ def search_resources(*, user, params):
         resources = list(base.filter(pk__in=matched_ids).distinct())
     else:
         resources = list(base)
+
+    if ocr_status_filter:
+        resources = [
+            resource for resource in resources
+            if (
+                getattr(resource, "_latest_ocr_status", None)
+                if getattr(resource, "_latest_ocr_status", None) is not None
+                else "NO_JOB"
+            ) == ocr_status_filter
+        ]
+    if indexing_status_filter:
+        resources = [
+            resource for resource in resources
+            if (
+                getattr(resource, "_latest_indexing_status", None)
+                if getattr(resource, "_latest_indexing_status", None) is not None
+                else "NO_JOB"
+            ) == indexing_status_filter
+        ]
 
     resources = apply_resource_filters(resources, params)
 
