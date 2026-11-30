@@ -19,6 +19,7 @@ from .admin_serializers import (
     AdminUserSubscriptionCreateSerializer,
 )
 from .models import SubscriptionPlan, UserSubscription
+from .services import expire_due_subscriptions
 from .serializers import (
     SubscriptionPlanSerializer,
     UserSubscriptionSerializer,
@@ -38,6 +39,7 @@ class MySubscriptionListView(generics.ListAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
+        expire_due_subscriptions(user=self.request.user)
         return (
             UserSubscription.objects
             .filter(user=self.request.user)
@@ -51,6 +53,7 @@ class CancelSubscriptionView(generics.GenericAPIView):
 
     @transaction.atomic
     def post(self, request, *args, **kwargs):
+        expire_due_subscriptions(user=request.user)
         subscription = get_object_or_404(
             UserSubscription.objects.select_for_update(),
             pk=kwargs["subscription_id"],
@@ -206,6 +209,7 @@ class AdminSubscriptionListCreateView(generics.ListCreateAPIView):
     permission_classes = [IsSuperAdmin]
 
     def get_queryset(self):
+        expire_due_subscriptions()
         queryset = UserSubscription.objects.select_related(
             "user", "plan"
         )
@@ -250,6 +254,8 @@ class AdminSubscriptionActionView(APIView):
             ),
             pk=subscription_id,
         )
+        expire_due_subscriptions(user=subscription.user)
+        subscription.refresh_from_db()
 
         if action in ("activate", "renew"):
             if not subscription.user.is_active:

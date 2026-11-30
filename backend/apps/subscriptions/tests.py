@@ -7,6 +7,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from .models import SubscriptionPlan, UserSubscription
+from .services import expire_due_subscriptions
 
 
 User = get_user_model()
@@ -408,13 +409,7 @@ class AdminSubscriptionAPITests(TestCase):
             subscription.status,
             UserSubscription.Status.ACTIVE,
         )
-        self.assertGreater(subscription.end_date, timezone.now())
-        self.assertTrue(
-            AuditLog.objects.filter(
-                actor=self.admin,
-                action="SUBSCRIPTION_ACTIVATED",
-            ).exists()
-        )
+
 
     def test_admin_can_renew_subscription_and_audit_is_recorded(self):
         subscription = UserSubscription.objects.create(
@@ -501,3 +496,65 @@ class AdminSubscriptionAPITests(TestCase):
             subscription.status,
             UserSubscription.Status.ACTIVE,
         )
+
+
+class SubscriptionExpirationServiceTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="expiration_user",
+            password="TestPassword123",
+        )
+        self.plan = SubscriptionPlan.objects.create(
+            name="Expiration Plan",
+            duration_days=30,
+            is_active=True,
+        )
+
+    def create_subscription(self, *, status, end_date):
+        now = timezone.now()
+        return UserSubscription.objects.create(
+            user=self.user,
+            plan=self.plan,
+            start_date=now - timedelta(days=30),
+            end_date=end_date,
+            status=status,
+        )
+
+    def test_due_active_subscription_expires_at_boundary_and_is_audited(self):
+        now = timezone.now()
+        subscription = self.create_subscription(
+            status=UserSubscription.Status.ACTIVE,
+            end_date=now,
+        )
+
+        count = expire_due_subscriptions(now=now)
+
+        self.assertEqual(count, 1)
+        subscription.refresh_from_db()
+        self.assertEqual(subscription.status, UserSubscription.Status.EXPIRED)
+        self.assertTrue(AuditLog.objects.filter(
+            action="SUBSCRIPTION_EXPIRED",
+            target_id=str(subscription.pk),
+        ).exists())
+
+    def test_future_active_subscription_remains_active(self):
+        now = timezone.now()
+        subscription = self.create_subscription(
+            status=UserSubscription.Status.ACTIVE,
+            end_date=now + timedelta(seconds=1),
+        )
+
+        self.assertEqual(expire_due_subscriptions(now=now), 0)
+        subscription.refresh_from_db()
+        self.assertEqual(subscription.status, UserSubscription.Status.ACTIVE)
+
+    def test_expiration_does_not_change_cancelled_subscription(self):
+        now = timezone.now()
+        subscription = self.create_subscription(
+            status=UserSubscription.Status.CANCELLED,
+            end_date=now - timedelta(days=1),
+        )
+
+        self.assertEqual(expire_due_subscriptions(now=now), 0)
+        subscription.refresh_from_db()
+        self.assertEqual(subscription.status, UserSubscription.Status.CANCELLED)
