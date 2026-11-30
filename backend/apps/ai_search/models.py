@@ -58,6 +58,14 @@ class AISearchQuery(models.Model):
         max_length=20,
         default="COMPLETED",
     )
+    search_mode = models.CharField(
+        max_length=30,
+        choices=[
+            ("AGENT", "Agent"),
+            ("ADVANCED_FALLBACK", "Advanced fallback"),
+        ],
+        default="AGENT",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -103,7 +111,7 @@ class AISearchCitation(models.Model):
     )
     excerpt = models.TextField(blank=True)
 
-    page_number = models.PositiveIntegerField()
+    page_number = models.PositiveIntegerField(null=True, blank=True)
     relevance_score = models.FloatField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 

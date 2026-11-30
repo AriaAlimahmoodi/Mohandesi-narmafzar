@@ -15,6 +15,10 @@ class AISearchRequestSerializer(serializers.Serializer):
         min_value=1,
         max_value=20,
     )
+    think = serializers.BooleanField(
+        required=False,
+        default=False,
+    )
 
 
 class AISearchCitationSerializer(serializers.ModelSerializer):
@@ -59,38 +63,7 @@ class AISearchHistoryListSerializer(serializers.ModelSerializer):
             "id",
             "query",
             "status",
-            "created_at",
-            "results_count",
-        )
-
-    class Meta:
-        model = AISearchCitation
-        fields = (
-            "id",
-            "resource_id",
-            "resource_title",
-            "resource_file_id",
-            "resource_file_version",
-            "chunk_id",
-            "page_number",
-            "relevance_score",
-            "excerpt",
-            "created_at",
-        )
-
-
-class AISearchHistoryListSerializer(serializers.ModelSerializer):
-    results_count = serializers.IntegerField(
-        source="citations.count",
-        read_only=True,
-    )
-
-    class Meta:
-        model = AISearchQuery
-        fields = (
-            "id",
-            "query",
-            "status",
+            "search_mode",
             "created_at",
             "results_count",
         )
@@ -109,6 +82,7 @@ class AISearchHistoryDetailSerializer(serializers.ModelSerializer):
             "query",
             "response",
             "status",
+            "search_mode",
             "created_at",
             "citations",
         )
