@@ -9,6 +9,9 @@ from PIL import Image
 
 from apps.resources.models import ResourceFile
 from apps.document_processing.models import OCRJob
+from apps.ai_search.services.indexing import (
+    index_ocr_job,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -79,6 +82,9 @@ def process_ocr_job(job):
     job.completed_at = None
     job.error_message = ""
     job.extracted_text = ""
+    job.indexing_status = OCRJob.IndexingStatus.NOT_STARTED
+    job.indexing_error = ""
+
     job.save(
         update_fields=[
             "status",
@@ -86,6 +92,8 @@ def process_ocr_job(job):
             "completed_at",
             "error_message",
             "extracted_text",
+            "indexing_status",
+            "indexing_error",
         ]
     )
 
@@ -138,5 +146,44 @@ def process_ocr_job(job):
                 "completed_at",
             ]
         )
+
+        return job
+
+    job.indexing_status = OCRJob.IndexingStatus.PROCESSING
+    job.indexing_error = ""
+    job.save(
+        update_fields=[
+            "indexing_status",
+            "indexing_error",
+        ]
+    )
+
+    try:
+        indexed_count = index_ocr_job(job)
+
+        job.indexing_status = OCRJob.IndexingStatus.COMPLETED
+        job.indexing_error = ""
+
+        logger.info(
+            "OCR job %s indexed successfully: %s chunks",
+            job.pk,
+            indexed_count,
+        )
+
+    except Exception as exc:
+        logger.exception(
+            "Indexing failed for OCR job %s",
+            job.pk,
+        )
+
+        job.indexing_status = OCRJob.IndexingStatus.FAILED
+        job.indexing_error = str(exc)
+
+    job.save(
+        update_fields=[
+            "indexing_status",
+            "indexing_error",
+        ]
+    )
 
     return job

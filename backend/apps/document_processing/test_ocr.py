@@ -86,6 +86,42 @@ class OCRJobTests(TestCase):
         with patch(
             "apps.document_processing.services.ocr_service.extract_pdf_text",
             return_value=expected_text,
+        ), patch(
+            "apps.document_processing.services.ocr_service.index_ocr_job",
+            return_value=1,
+        ) as mock_index:
+            result = process_ocr_job(job)
+
+        result.refresh_from_db()
+
+        self.assertEqual(result.status, OCRJob.Status.COMPLETED)
+        self.assertEqual(result.extracted_text, expected_text)
+        self.assertEqual(result.error_message, "")
+        self.assertEqual(
+            result.indexing_status,
+            OCRJob.IndexingStatus.COMPLETED,
+        )
+        self.assertEqual(result.indexing_error, "")
+        self.assertIsNotNone(result.started_at)
+        self.assertIsNotNone(result.completed_at)
+        mock_index.assert_called_once_with(job)
+
+    def test_indexing_failure_does_not_fail_ocr(self):
+        resource_file = self.create_resource_file()
+
+        job = OCRJob.objects.create(
+            resource_file=resource_file,
+            created_by=self.user,
+        )
+
+        expected_text = "Successfully extracted PDF text."
+
+        with patch(
+            "apps.document_processing.services.ocr_service.extract_pdf_text",
+            return_value=expected_text,
+        ), patch(
+            "apps.document_processing.services.ocr_service.index_ocr_job",
+            side_effect=Exception("Test indexing failure"),
         ):
             result = process_ocr_job(job)
 
@@ -94,7 +130,14 @@ class OCRJobTests(TestCase):
         self.assertEqual(result.status, OCRJob.Status.COMPLETED)
         self.assertEqual(result.extracted_text, expected_text)
         self.assertEqual(result.error_message, "")
-        self.assertIsNotNone(result.started_at)
+        self.assertEqual(
+            result.indexing_status,
+            OCRJob.IndexingStatus.FAILED,
+        )
+        self.assertEqual(
+            result.indexing_error,
+            "Test indexing failure",
+        )
         self.assertIsNotNone(result.completed_at)
 
     def test_epub_file_is_rejected(self):
