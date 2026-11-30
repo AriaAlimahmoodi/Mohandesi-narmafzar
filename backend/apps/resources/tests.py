@@ -1,5 +1,6 @@
 import hashlib
 import io
+import re
 import zipfile
 from datetime import timedelta
 from django.utils import timezone
@@ -10,7 +11,9 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
 from django.test import SimpleTestCase, TestCase
+from django.test.utils import CaptureQueriesContext
 from rest_framework import serializers
 from rest_framework.test import APIClient
 from rest_framework.test import APIRequestFactory
@@ -797,6 +800,53 @@ class ResourceSearchTests(TestCase):
         self.assertEqual(result["id"], resource.id)
         self.assertIn("Atlas", result["snippet"])
 
+    def test_ocr_match_returns_file_id_for_the_matching_job(self):
+        resource = self.create_resource("Two File Resource")
+        first_file = self.create_file(resource)
+        self.create_ocr(first_file, "Unrelated content in the first file.")
+        first_file.is_active = False
+        first_file.save(update_fields=["is_active"])
+
+        second_content = b"second indexed PDF version"
+        second_file = ResourceFile.objects.create(
+            resource=resource,
+            file=ContentFile(
+                second_content,
+                name=f"search-second-{resource.pk}.pdf",
+            ),
+            file_type=ResourceFile.FileType.PDF,
+            size_bytes=len(second_content),
+            sha256=hashlib.sha256(second_content).hexdigest(),
+            version=2,
+            is_active=True,
+        )
+        self.create_ocr(
+            second_file,
+            "distinctive needle appears in the second file.",
+        )
+        self.grant_read(resource)
+
+        response = self.client.get(self.url, {"q": "distinctive needle"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 1)
+        result = response.data["results"][0]
+        self.assertIn("distinctive", result["snippet"])
+        self.assertEqual(result["resource_file_id"], second_file.pk)
+        self.assertNotEqual(result["resource_file_id"], first_file.pk)
+
+    def test_metadata_match_without_ocr_source_has_no_file_id(self):
+        resource = self.create_resource("Metadata-only Needle")
+        self.create_file(resource)
+
+        response = self.client.get(self.url, {"q": "metadata-only"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 1)
+        result = response.data["results"][0]
+        self.assertEqual(result["snippet"], "")
+        self.assertIsNone(result["resource_file_id"])
+
     def test_ocr_text_is_not_exposed_without_read_permission(self):
         resource = self.create_resource("Classified Token")
         resource_file = self.create_file(resource)
@@ -815,6 +865,65 @@ class ResourceSearchTests(TestCase):
         result = response.data["results"][0]
         self.assertFalse(result["permissions"]["read"])
         self.assertEqual(result["snippet"], "")
+
+    def test_ocr_text_is_only_selected_for_readable_resources(self):
+        unreadable_resource = self.create_resource("Unreadable source")
+        unreadable_file = self.create_file(unreadable_resource)
+        unreadable_job = self.create_ocr(
+            unreadable_file,
+            "needle text from a resource without READ permission",
+        )
+
+        readable_resource = self.create_resource("Readable source")
+        readable_file = self.create_file(readable_resource)
+        readable_job = self.create_ocr(
+            readable_file,
+            "needle text from a resource with READ permission",
+        )
+        self.grant_read(readable_resource)
+
+        with CaptureQueriesContext(connection) as captured_queries:
+            response = self.client.get(self.url, {"q": "needle"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [result["id"] for result in response.data["results"]],
+            [readable_resource.pk],
+        )
+
+        text_selection_queries = []
+        for query in captured_queries:
+            sql = query["sql"]
+            select_clause = sql.split(" FROM ", 1)[0].upper()
+            if (
+                '"DOCUMENT_PROCESSING_OCRJOB"' in sql.upper()
+                and '"EXTRACTED_TEXT"' in select_clause
+            ):
+                text_selection_queries.append(sql)
+
+        self.assertTrue(text_selection_queries)
+        self.assertTrue(
+            any(
+                re.search(
+                    rf'"DOCUMENT_PROCESSING_OCRJOB"\."ID" IN '
+                    rf'\({readable_job.pk}\)',
+                    sql,
+                    re.IGNORECASE,
+                )
+                for sql in text_selection_queries
+            )
+        )
+        self.assertTrue(
+            all(
+                not re.search(
+                    rf'"DOCUMENT_PROCESSING_OCRJOB"\."ID" IN '
+                    rf'\({unreadable_job.pk}\)',
+                    sql,
+                    re.IGNORECASE,
+                )
+                for sql in text_selection_queries
+            )
+        )
 
     def test_failed_ocr_job_is_not_searchable(self):
         resource = self.create_resource("Unrelated Resource")

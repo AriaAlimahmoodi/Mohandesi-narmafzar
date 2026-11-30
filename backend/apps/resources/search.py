@@ -1,15 +1,20 @@
 from difflib import get_close_matches
 
 from django.core.paginator import EmptyPage, Paginator
-from django.db.models import F, Q, Value, TextField
+from django.db.models import Exists, F, OuterRef, Q, Value, TextField
 from django.db.models.functions import Lower, Replace
+from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from apps.access_control.models import AccessGrant
+from apps.access_control.models import (
+    AccessGrant,
+    AccessGroupMembership,
+)
 from apps.access_control.services.permissions import can_access_resource
 from apps.document_processing.models import OCRJob
+from apps.subscriptions.models import UserSubscription
 
-from .models import Resource, ResourceFile
+from .models import Collection, Resource, ResourceFile
 from .services import get_accessible_resources
 
 
@@ -98,6 +103,124 @@ def split_values(params, key):
     return [str(value).strip() for value in values if str(value).strip()]
 
 
+def apply_resource_filters(resources, params):
+    """Apply the shared Advanced Search filters to resource objects."""
+    resources = list(resources)
+
+    category_values = split_values(params, "category")
+    if not category_values:
+        category_values = split_values(params, "category_ids")
+    if category_values:
+        try:
+            category_ids = {int(value) for value in category_values}
+        except ValueError:
+            raise ValidationError({
+                "category": "Category IDs must be integers."
+            })
+        resources = [
+            item for item in resources if item.category_id in category_ids
+        ]
+
+    languages = {
+        normalize_text(value)
+        for value in split_values(params, "language")
+    }
+    if not languages:
+        languages = {
+            normalize_text(value)
+            for value in split_values(params, "languages")
+        }
+    if languages:
+        resources = [
+            item for item in resources
+            if normalize_text(item.language) in languages
+        ]
+
+    file_types = {value.upper() for value in split_values(params, "file_type")}
+    if not file_types:
+        file_types = {
+            value.upper()
+            for value in split_values(params, "file_types")
+        }
+    if file_types:
+        allowed_types = set(ResourceFile.FileType.values)
+        if not file_types.issubset(allowed_types):
+            raise ValidationError({
+                "file_type": "Only PDF and EPUB are supported."
+            })
+        resources = [
+            item for item in resources
+            if any(
+                file.is_active and file.file_type in file_types
+                for file in item.files.all()
+            )
+        ]
+
+    year_from = parse_integer(params, "year_from", minimum=1)
+    year_to = parse_integer(params, "year_to", minimum=1)
+    year = parse_integer(params, "year", minimum=1)
+    calendar = str(params.get("year_calendar", "") or "").upper()
+
+    if year and (year_from is not None or year_to is not None):
+        raise ValidationError({
+            "year": "Use year or year_from/year_to, not both."
+        })
+    if year is not None or year_from is not None or year_to is not None:
+        if calendar not in ("GREGORIAN", "JALALI"):
+            raise ValidationError({
+                "year_calendar": "Choose GREGORIAN or JALALI."
+            })
+        if year_from is not None and year_to is not None and year_from > year_to:
+            raise ValidationError({
+                "year_to": "Must be greater than or equal to year_from."
+            })
+        lower = year if year is not None else year_from
+        upper = year if year is not None else year_to
+        resources = [
+            item for item in resources
+            if item.publication_year is not None
+            and item.publication_year_calendar == calendar
+            and (lower is None or item.publication_year >= lower)
+            and (upper is None or item.publication_year <= upper)
+        ]
+
+    return resources
+
+
+ALLOWED_RESOURCE_SORTS = {
+    "relevance", "publication_year", "title", "created_at"
+}
+
+
+def sort_resources(resources, sort, *, relevance_key=None):
+    """Use Advanced Search ordering rules with an optional relevance key."""
+    resources = list(resources)
+    if sort not in ALLOWED_RESOURCE_SORTS:
+        raise ValidationError({
+            "sort": "Use relevance, publication_year, title, or created_at."
+        })
+    if sort == "title":
+        resources.sort(
+            key=lambda item: (normalize_text(item.title), item.pk)
+        )
+    elif sort == "publication_year":
+        resources.sort(
+            key=lambda item: (
+                item.publication_year_calendar or "",
+                -(item.publication_year or 0),
+                item.pk,
+            )
+        )
+    elif sort == "created_at":
+        resources.sort(
+            key=lambda item: (item.created_at, item.pk),
+            reverse=True,
+        )
+    elif relevance_key is not None:
+        resources.sort(key=relevance_key)
+    return resources
+
+
 def resource_permissions(user, resource):
     return {
         "preview": can_access_resource(
@@ -122,6 +245,123 @@ def access_status_label(perms):
     return "metadata_only"
 
 
+def readable_resource_ids(user, candidate_ids):
+    """Return READ-authorized IDs in a fixed number of permission queries."""
+    candidate_ids = set(candidate_ids)
+    if not candidate_ids:
+        return set()
+
+    authenticated = getattr(user, "is_authenticated", False)
+    if not authenticated or not user.is_active:
+        return set()
+    if user.is_super_admin():
+        return candidate_ids
+
+    now = timezone.now()
+    policy_aliases = {}
+    valid_policy = Q(pk__in=[])
+
+    for policy in Resource.AccessPolicy.values:
+        matching_collections = Collection.objects.filter(
+            resources=OuterRef("pk"),
+            is_active=True,
+            access_policy=policy,
+        )
+        conflicting_collections = (
+            Collection.objects
+            .filter(resources=OuterRef("pk"), is_active=True)
+            .exclude(access_policy=policy)
+        )
+        matching_alias = f"_read_has_collection_{policy.lower()}"
+        conflict_alias = f"_read_has_conflict_{policy.lower()}"
+        policy_aliases[matching_alias] = Exists(matching_collections)
+        policy_aliases[conflict_alias] = Exists(conflicting_collections)
+        valid_policy |= (
+            Q(access_policy=policy)
+            | Q(
+                access_policy__isnull=True,
+                **{matching_alias: True, conflict_alias: False},
+            )
+        )
+
+    readable_candidates = (
+        Resource.objects
+        .filter(pk__in=candidate_ids, status=Resource.Status.PUBLISHED)
+        .alias(**policy_aliases)
+        .filter(valid_policy)
+    )
+    valid_ids = set(readable_candidates.values_list("pk", flat=True))
+    if not valid_ids:
+        return set()
+    subscription_policy_ids = set(
+        readable_candidates.filter(
+            Q(access_policy=Resource.AccessPolicy.SUBSCRIPTION_LIMITED)
+            | Q(
+                access_policy__isnull=True,
+                _read_has_collection_subscription_limited=True,
+                _read_has_conflict_subscription_limited=False,
+            )
+        ).values_list("pk", flat=True)
+    )
+
+    active_groups = AccessGroupMembership.objects.filter(
+        user=user,
+        group__is_active=True,
+    ).values("group_id")
+    valid_grants = (
+        AccessGrant.objects
+        .filter(operation=AccessGrant.Operation.READ)
+        .filter(
+            Q(valid_from__isnull=True) | Q(valid_from__lte=now),
+            Q(valid_until__isnull=True) | Q(valid_until__gt=now),
+        )
+        .filter(Q(user=user) | Q(group_id__in=active_groups))
+    )
+    granted_ids = set(
+        valid_grants.filter(resource_id__in=valid_ids)
+        .values_list("resource_id", flat=True)
+    )
+    collection_grant_ids = valid_grants.filter(
+        collection__isnull=False
+    ).values("collection_id")
+    granted_ids.update(
+        Resource.objects.filter(
+            pk__in=valid_ids,
+            collections__is_active=True,
+            collections__id__in=collection_grant_ids,
+        ).values_list("pk", flat=True)
+    )
+
+    valid_subscriptions = UserSubscription.objects.filter(
+        user=user,
+        status=UserSubscription.Status.ACTIVE,
+        start_date__lte=now,
+        end_date__gt=now,
+        plan__is_active=True,
+    ).values("plan_id")
+    subscribed_ids = set(
+        Resource.objects.filter(
+            pk__in=subscription_policy_ids,
+            subscription_permissions__operation=AccessGrant.Operation.READ,
+            subscription_permissions__plan_id__in=valid_subscriptions,
+        ).values_list("pk", flat=True)
+    )
+    subscribed_ids.update(
+        Resource.objects.filter(
+            pk__in=subscription_policy_ids,
+            collections__is_active=True,
+            collections__subscription_permissions__operation=(
+                AccessGrant.Operation.READ
+            ),
+            collections__subscription_permissions__plan_id__in=(
+                valid_subscriptions
+            ),
+        ).values_list("pk", flat=True)
+    )
+
+    return granted_ids | subscribed_ids
+
+
 def search_resources(*, user, params):
     raw_query = params.get("q", "")
     query = normalize_text(raw_query)
@@ -131,30 +371,6 @@ def search_resources(*, user, params):
     page_size = parse_integer(
         params, "page_size", default=10, minimum=1, maximum=100
     )
-
-    year_from = parse_integer(params, "year_from", minimum=1)
-    year_to = parse_integer(params, "year_to", minimum=1)
-    year = parse_integer(params, "year", minimum=1)
-    calendar = params.get("year_calendar", "").upper()
-
-    if year and (year_from is not None or year_to is not None):
-        raise ValidationError({
-            "year": "Use year or year_from/year_to, not both."
-        })
-
-    if year is not None or year_from is not None or year_to is not None:
-        if calendar not in ("GREGORIAN", "JALALI"):
-            raise ValidationError({
-                "year_calendar": "Choose GREGORIAN or JALALI."
-            })
-        if (
-            year_from is not None
-            and year_to is not None
-            and year_from > year_to
-        ):
-            raise ValidationError({
-                "year_to": "Must be greater than or equal to year_from."
-            })
 
     base = (
         get_accessible_resources(user)
@@ -206,23 +422,29 @@ def search_resources(*, user, params):
             )
 
             matching_jobs = ocr_base.filter(_search_text__contains=term)
-            job_rows = list(
-                matching_jobs.values_list(
-                    "resource_file__resource_id", "pk", "extracted_text"
-                )
+            candidate_job_rows = list(
+                matching_jobs.values_list("resource_file__resource_id", "pk")
+            )
+            candidate_ocr_ids = {
+                resource_id for resource_id, _ in candidate_job_rows
+            }
+            readable_ocr_ids = readable_resource_ids(
+                user,
+                candidate_ocr_ids,
             )
 
-            candidate_ocr_ids = {
-                resource_id for resource_id, _, _ in job_rows
-            }
-            readable_ocr_ids = set()
-
-            if candidate_ocr_ids:
-                for resource in base.filter(pk__in=candidate_ocr_ids):
-                    if can_access_resource(
-                        user, resource, AccessGrant.Operation.READ
-                    ):
-                        readable_ocr_ids.add(resource.pk)
+            readable_job_ids = [
+                job_id
+                for resource_id, job_id in candidate_job_rows
+                if resource_id in readable_ocr_ids
+            ]
+            job_rows = []
+            if readable_job_ids:
+                job_rows = list(
+                    matching_jobs.filter(pk__in=readable_job_ids).values_list(
+                        "resource_file__resource_id", "pk", "extracted_text"
+                    )
+                )
 
             for resource_id, job_id, extracted_text in job_rows:
                 if resource_id in readable_ocr_ids:
@@ -243,58 +465,7 @@ def search_resources(*, user, params):
     else:
         resources = list(base)
 
-    # Category filter: OR among selected category IDs.
-    category_values = split_values(params, "category")
-    if category_values:
-        try:
-            category_ids = {int(value) for value in category_values}
-        except ValueError:
-            raise ValidationError({
-                "category": "Category IDs must be integers."
-            })
-        resources = [
-            item for item in resources if item.category_id in category_ids
-        ]
-
-    # Language filter: OR among selected languages.
-    languages = {
-        normalize_text(value) for value in split_values(params, "language")
-    }
-    if languages:
-        resources = [
-            item for item in resources
-            if normalize_text(item.language) in languages
-        ]
-
-    # File type filter: OR among selected formats.
-    file_types = {
-        value.upper() for value in split_values(params, "file_type")
-    }
-    if file_types:
-        allowed_types = set(ResourceFile.FileType.values)
-        if not file_types.issubset(allowed_types):
-            raise ValidationError({
-                "file_type": "Only PDF and EPUB are supported."
-            })
-        resources = [
-            item for item in resources
-            if any(
-                file.is_active and file.file_type in file_types
-                for file in item.files.all()
-            )
-        ]
-
-    # Publication years are compared only inside the selected calendar.
-    if year is not None or year_from is not None or year_to is not None:
-        lower = year if year is not None else year_from
-        upper = year if year is not None else year_to
-        resources = [
-            item for item in resources
-            if item.publication_year is not None
-            and item.publication_year_calendar == calendar
-            and (lower is None or item.publication_year >= lower)
-            and (upper is None or item.publication_year <= upper)
-        ]
+    resources = apply_resource_filters(resources, params)
 
     access_filter = params.get("access_status", "").strip().lower()
     valid_access_filters = {
@@ -317,57 +488,34 @@ def search_resources(*, user, params):
         filtered.append(resource)
 
     sort = params.get("sort", "relevance" if terms else "created_at")
-    allowed_sorts = {
-        "relevance", "publication_year", "title", "created_at"
-    }
-    if sort not in allowed_sorts:
-        raise ValidationError({
-            "sort": "Use relevance, publication_year, title, or created_at."
-        })
 
-    if sort == "title":
-        filtered.sort(
-            key=lambda item: (normalize_text(item.title), item.pk)
+    def relevance(item):
+        title = normalize_text(item.title)
+        publisher = normalize_text(item.publisher)
+        keywords = normalize_text(item.keywords)
+        description = normalize_text(item.description)
+        ocr_text = normalize_text(
+            " ".join(ocr_text_by_resource.get(item.pk, {}).values())
         )
-    elif sort == "publication_year":
-        # Calendar is a separate grouping; years from different calendars
-        # are never compared as if they belonged to one calendar.
-        filtered.sort(
-            key=lambda item: (
-                item.publication_year_calendar or "",
-                -(item.publication_year or 0),
-                item.pk,
-            )
+        authors = " ".join(
+            normalize_text(author.name)
+            for author in item.authors.all()
         )
-    elif sort == "created_at":
-        filtered.sort(
-            key=lambda item: (item.created_at, item.pk),
-            reverse=True,
-        )
-    else:
-        def relevance(item):
-            title = normalize_text(item.title)
-            publisher = normalize_text(item.publisher)
-            keywords = normalize_text(item.keywords)
-            description = normalize_text(item.description)
-            ocr_text = normalize_text(
-                " ".join(ocr_text_by_resource.get(item.pk, {}).values())
-            )
-            authors = " ".join(
-                normalize_text(author.name)
-                for author in item.authors.all()
-            )
-            score = 0
-            for term in terms:
-                score += title.count(term) * 5
-                score += authors.count(term) * 4
-                score += keywords.count(term) * 3
-                score += publisher.count(term) * 2
-                score += description.count(term)
-                score += ocr_text.count(term)
-            return (-score, item.pk)
+        score = 0
+        for term in terms:
+            score += title.count(term) * 5
+            score += authors.count(term) * 4
+            score += keywords.count(term) * 3
+            score += publisher.count(term) * 2
+            score += description.count(term)
+            score += ocr_text.count(term)
+        return (-score, item.pk)
 
-        filtered.sort(key=relevance)
+    filtered = sort_resources(
+        filtered,
+        sort,
+        relevance_key=relevance if sort == "relevance" else None,
+    )
 
     paginator = Paginator(filtered, page_size)
     try:
@@ -387,6 +535,7 @@ def search_resources(*, user, params):
         )
 
         snippet = ""
+        snippet_file_id = None
         if terms and perms["read"]:
             matching_job_ids = ocr_job_ids_by_resource.get(resource.pk, set())
             if matching_job_ids:
@@ -408,6 +557,8 @@ def search_resources(*, user, params):
                     snippet = find_original_match(
                         job.extracted_text, terms
                     )
+                    if snippet:
+                        snippet_file_id = job.resource_file_id
 
         results.append({
             "id": resource.pk,
@@ -427,6 +578,7 @@ def search_resources(*, user, params):
             "access_status": status,
             "permissions": perms,
             "snippet": snippet,
+            "resource_file_id": snippet_file_id,
         })
 
     # Suggestions are generated only from metadata visible to this user.
