@@ -1,4 +1,7 @@
+import hashlib
+import io
 import tempfile
+import zipfile
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -8,8 +11,11 @@ from rest_framework.test import APIClient
 from apps.document_processing.models import OCRJob
 from apps.document_processing.services.ocr_service import (
     OCRProcessingError,
+    extract_epub_text,
     process_ocr_job,
 )
+from apps.ai_search.models import ResourceChunk
+from apps.access_control.models import AuditLog
 from apps.identity.models import User
 from apps.resources.models import Resource, ResourceFile
 
@@ -72,6 +78,29 @@ class OCRJobTests(TestCase):
             version=1,
             is_active=is_active,
         )
+
+    def create_epub_bytes(self, chapter_html):
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.writestr(
+                "mimetype",
+                "application/epub+zip",
+                compress_type=zipfile.ZIP_STORED,
+            )
+            archive.writestr(
+                "META-INF/container.xml",
+                '<container><rootfiles><rootfile full-path="OEBPS/book.opf" '
+                'media-type="application/oebps-package+xml"/>'
+                "</rootfiles></container>",
+            )
+            archive.writestr(
+                "OEBPS/book.opf",
+                '<package><manifest><item id="chapter" '
+                'href="text/chapter.xhtml" media-type="application/xhtml+xml"/>'
+                '</manifest><spine><itemref idref="chapter"/></spine></package>',
+            )
+            archive.writestr("OEBPS/text/chapter.xhtml", chapter_html)
+        return output.getvalue()
 
     def test_successful_ocr_processing(self):
         resource_file = self.create_resource_file()
@@ -140,10 +169,30 @@ class OCRJobTests(TestCase):
         )
         self.assertIsNotNone(result.completed_at)
 
-    def test_epub_file_is_rejected(self):
-        resource_file = self.create_resource_file(
-            file_type="EPUB",
-            filename="sample.epub",
+    @patch("apps.ai_search.services.indexing.QdrantService")
+    @patch("apps.ai_search.services.indexing.OllamaEmbeddingService")
+    def test_epub_file_is_extracted_and_indexed(
+        self,
+        embedding_class,
+        qdrant_class,
+    ):
+        epub_bytes = self.create_epub_bytes(
+            "<html><body><h1>English title</h1>"
+            "<p>\u0645\u062a\u0646 \u0641\u0627\u0631\u0633\u06cc searchable phrase.</p>"
+            "<p>Ù…ØªÙ† ÙØ§Ø±Ø³ÛŒ searchable phrase.</p>"
+            "<script>hidden script phrase</script></body></html>"
+        )
+        uploaded = SimpleUploadedFile(
+            "sample.epub", epub_bytes, content_type="application/epub+zip"
+        )
+        resource_file = ResourceFile.objects.create(
+            resource=self.resource,
+            file=uploaded,
+            file_type=ResourceFile.FileType.EPUB,
+            size_bytes=len(epub_bytes),
+            sha256=hashlib.sha256(epub_bytes).hexdigest(),
+            version=1,
+            is_active=True,
         )
 
         job = OCRJob.objects.create(
@@ -151,12 +200,34 @@ class OCRJobTests(TestCase):
             created_by=self.user,
         )
 
+        embedding_class.return_value.embed.return_value = [0.1] * 1024
         result = process_ocr_job(job)
         result.refresh_from_db()
 
-        self.assertEqual(result.status, OCRJob.Status.FAILED)
-        self.assertIn("PDF files only", result.error_message)
-        self.assertIsNotNone(result.completed_at)
+        self.assertEqual(result.status, OCRJob.Status.COMPLETED)
+        self.assertIn("English title", result.extracted_text)
+        self.assertIn(
+            "\u0645\u062a\u0646 \u0641\u0627\u0631\u0633\u06cc searchable phrase",
+            result.extracted_text,
+        )
+        self.assertIn("Ù…ØªÙ† ÙØ§Ø±Ø³ÛŒ searchable phrase", result.extracted_text)
+        self.assertNotIn("hidden script phrase", result.extracted_text)
+        self.assertEqual(result.indexing_status, OCRJob.IndexingStatus.COMPLETED)
+        self.assertGreater(ResourceChunk.objects.filter(resource_file=resource_file).count(), 0)
+        qdrant_class.return_value.upsert_point.assert_called()
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action="EPUB_TEXT_EXTRACTED",
+                target_id=str(job.pk),
+            ).exists()
+        )
+
+    def test_malformed_epub_is_rejected_safely(self):
+        with tempfile.NamedTemporaryFile(suffix=".epub") as epub_file:
+            epub_file.write(b"not a zip archive")
+            epub_file.flush()
+            with self.assertRaises(OCRProcessingError):
+                extract_epub_text(epub_file.name)
 
     def test_ocr_processing_error_is_saved(self):
         resource_file = self.create_resource_file()
@@ -243,12 +314,29 @@ class OCRJobTests(TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(OCRJob.objects.count(), 0)
 
-    def test_epub_cannot_create_ocr_job(self):
+    def test_librarian_can_create_epub_extraction_job(self):
         resource_file = self.create_resource_file(
             file_type="EPUB",
             filename="sample.epub",
         )
 
+        self.client.force_authenticate(user=self.librarian)
+
+        response = self.client.post(
+            f"/api/v1/resources/{resource_file.id}/ocr/",
+            {"language": "fas+eng"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(OCRJob.objects.count(), 1)
+
+    def test_inactive_epub_cannot_create_ocr_job(self):
+        resource_file = self.create_resource_file(
+            file_type="EPUB",
+            filename="inactive.epub",
+            is_active=False,
+        )
         self.client.force_authenticate(user=self.librarian)
 
         response = self.client.post(
