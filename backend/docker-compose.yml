@@ -1,4 +1,4 @@
-services:
+﻿services:
   db:
     image: postgres:19
     restart: unless-stopped
@@ -22,6 +22,18 @@ services:
     volumes:
       - qdrant_data:/qdrant/storage
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
   web:
     build:
       context: .
@@ -29,9 +41,14 @@ services:
     restart: unless-stopped
     command: python manage.py runserver 0.0.0.0:8000
     environment:
+      DJANGO_ENV: ${DJANGO_ENV:-development}
       DJANGO_DEBUG: ${DJANGO_DEBUG:-False}
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY must be set}
       DJANGO_ALLOWED_HOSTS: 127.0.0.1,localhost
+      DJANGO_SECURE_SSL_REDIRECT: ${DJANGO_SECURE_SSL_REDIRECT:-False}
+      DJANGO_SECURE_HSTS_SECONDS: ${DJANGO_SECURE_HSTS_SECONDS:-0}
+      DRF_LOGIN_THROTTLE_RATE: ${DRF_LOGIN_THROTTLE_RATE:-10/minute}
+      DRF_REGISTRATION_THROTTLE_RATE: ${DRF_REGISTRATION_THROTTLE_RATE:-20/hour}
       POSTGRES_DB: ${POSTGRES_DB:-digital_library}
       POSTGRES_USER: ${POSTGRES_USER:-library}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-library}
@@ -41,12 +58,15 @@ services:
       OLLAMA_CHAT_MODEL: ${OLLAMA_CHAT_MODEL:-qwen3:4b}
       OLLAMA_EMBEDDING_MODEL: ${OLLAMA_EMBEDDING_MODEL:-bge-m3}
       QDRANT_URL: http://qdrant:6333
+      CACHE_URL: redis://redis:6379/1
     ports:
       - "8000:8000"
     volumes:
       - .:/app
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   worker:
@@ -56,6 +76,7 @@ services:
     restart: unless-stopped
     command: python manage.py process_ocr_jobs --poll-interval 5
     environment:
+      DJANGO_ENV: ${DJANGO_ENV:-development}
       DJANGO_DEBUG: ${DJANGO_DEBUG:-False}
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY must be set}
       DJANGO_ALLOWED_HOSTS: 127.0.0.1,localhost
@@ -79,3 +100,4 @@ services:
 volumes:
   postgres_data:
   qdrant_data:
+  redis_data:
