@@ -1,9 +1,12 @@
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from drf_spectacular.utils import extend_schema
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.access_control.audit import record_audit_event
+from apps.access_control.models import AuditLog
 from .models import Payment
 from .serializers import (
     MockCompleteSerializer,
@@ -22,6 +25,7 @@ class PaymentCreateView(APIView):
         responses={201: PaymentCreateResponseSerializer},
     )
 
+    @transaction.atomic
     def post(self, request):
         serializer = PaymentCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -33,6 +37,19 @@ class PaymentCreateView(APIView):
             plan=plan,
             amount=plan.price,
             duration_days=plan.duration_days,
+        )
+        record_audit_event(
+            actor=request.user,
+            action="PAYMENT_CREATED",
+            target_type="Payment",
+            target_id=payment.pk,
+            target_label=str(payment.authority),
+            source=AuditLog.Source.API,
+            details={
+                "amount": payment.amount,
+                "plan_id": payment.plan_id,
+                "duration_days": payment.duration_days,
+            },
         )
 
         return Response(

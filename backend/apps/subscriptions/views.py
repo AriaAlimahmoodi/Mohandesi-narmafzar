@@ -85,6 +85,7 @@ class AdminSubscriptionPlanListCreateView(generics.ListCreateAPIView):
     permission_classes = [IsSuperAdmin]
     queryset = SubscriptionPlan.objects.all()
 
+    @transaction.atomic
     def perform_create(self, serializer):
         plan = serializer.save()
         record_audit_event(
@@ -102,6 +103,7 @@ class AdminSubscriptionPlanDetailView(generics.RetrieveUpdateAPIView):
     permission_classes = [IsSuperAdmin]
     queryset = SubscriptionPlan.objects.all()
 
+    @transaction.atomic
     def perform_update(self, serializer):
         plan = serializer.save()
         record_audit_event(
@@ -127,6 +129,7 @@ class AdminPlanResourceListCreateView(generics.ListCreateAPIView):
             queryset = queryset.filter(plan_id=plan_id)
         return queryset
 
+    @transaction.atomic
     def perform_create(self, serializer):
         mapping = serializer.save()
         record_audit_event(
@@ -146,6 +149,7 @@ class AdminPlanResourceDeleteView(generics.DestroyAPIView):
         "plan", "resource"
     )
 
+    @transaction.atomic
     def perform_destroy(self, instance):
         record_audit_event(
             actor=self.request.user,
@@ -175,6 +179,7 @@ class AdminPlanCollectionListCreateView(generics.ListCreateAPIView):
             queryset = queryset.filter(collection_id=collection_id)
         return queryset
 
+    @transaction.atomic
     def perform_create(self, serializer):
         mapping = serializer.save()
         record_audit_event(
@@ -194,6 +199,7 @@ class AdminPlanCollectionDeleteView(generics.DestroyAPIView):
         "plan", "collection"
     )
 
+    @transaction.atomic
     def perform_destroy(self, instance):
         record_audit_event(
             actor=self.request.user,
@@ -231,6 +237,7 @@ class AdminSubscriptionListCreateView(generics.ListCreateAPIView):
             return AdminUserSubscriptionCreateSerializer
         return UserSubscriptionSerializer
 
+    @transaction.atomic
     def perform_create(self, serializer):
         subscription = serializer.save()
         record_audit_event(
@@ -278,7 +285,10 @@ class AdminSubscriptionActionView(APIView):
             audit_action = "SUBSCRIPTION_ACTIVATED"
 
         elif action == "renew":
-            base_date = max(subscription.end_date, now)
+            if subscription.status == UserSubscription.Status.ACTIVE:
+                base_date = max(subscription.end_date, now)
+            else:
+                base_date = now
             subscription.end_date = base_date + timedelta(
                 days=subscription.plan.duration_days
             )

@@ -6,6 +6,8 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
+from apps.access_control.audit import record_audit_event
+from apps.access_control.models import AuditLog
 from apps.subscriptions.models import UserSubscription
 from .models import Payment
 
@@ -61,6 +63,19 @@ def complete_mock_payment(payment_id, user_id, token, outcome):
             payment.save(
                 update_fields=("status", "gateway_reference")
             )
+            record_audit_event(
+                actor=payment.user,
+                action="PAYMENT_FAILED",
+                target_type="Payment",
+                target_id=payment.pk,
+                target_label=str(payment.authority),
+                source=AuditLog.Source.API,
+                details={
+                    "amount": payment.amount,
+                    "plan_id": payment.plan_id,
+                    "result": "FAILED",
+                },
+            )
             return payment
 
         now = timezone.now()
@@ -86,6 +101,34 @@ def complete_mock_payment(payment_id, user_id, token, outcome):
                 "subscription",
                 "paid_at",
             )
+        )
+
+        record_audit_event(
+            actor=payment.user,
+            action="PAYMENT_SUCCEEDED",
+            target_type="Payment",
+            target_id=payment.pk,
+            target_label=str(payment.authority),
+            source=AuditLog.Source.API,
+            details={
+                "amount": payment.amount,
+                "plan_id": payment.plan_id,
+                "subscription_id": subscription.pk,
+                "result": "SUCCESS",
+            },
+        )
+        record_audit_event(
+            actor=payment.user,
+            action="SUBSCRIPTION_ACTIVATED",
+            target_type="UserSubscription",
+            target_id=subscription.pk,
+            target_label=str(subscription),
+            source=AuditLog.Source.API,
+            details={
+                "plan_id": subscription.plan_id,
+                "payment_id": payment.pk,
+                "end_date": subscription.end_date.isoformat(),
+            },
         )
 
         return payment
