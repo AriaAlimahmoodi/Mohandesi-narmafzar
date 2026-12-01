@@ -211,6 +211,13 @@ class ResourceAdmin(admin.ModelAdmin):
     readonly_fields = ("status",)
     actions = ("publish_selected_resources", "archive_selected_resources")
 
+    def has_delete_permission(self, request, obj=None):
+        return bool(
+            request.user
+            and request.user.is_active
+            and request.user.is_super_admin()
+        )
+
     @admin.action(description="Publish selected draft resources")
     def publish_selected_resources(self, request, queryset):
         succeeded = 0

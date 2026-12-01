@@ -202,11 +202,6 @@ class ResourceSerializer(serializers.ModelSerializer):
         authors = validated_data.pop("authors", [])
         tags = validated_data.pop("tags", [])
 
-        if not uploaded:
-            raise serializers.ValidationError({
-                "file": "A resource file is required."
-            })
-
         resource = register_resource(
             user=self.context["request"].user,
             resource_data=validated_data,

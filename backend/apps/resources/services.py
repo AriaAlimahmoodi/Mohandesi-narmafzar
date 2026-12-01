@@ -4,6 +4,7 @@ from django.db import transaction
 from django.db.models import Exists, OuterRef, Q, Max
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 
 from apps.access_control.models import AccessGrant, AccessGroupMembership, AuditLog
 from apps.access_control.audit import record_audit_event
@@ -17,13 +18,17 @@ logger = logging.getLogger(__name__)
 
 
 def register_resource(*, user, resource_data, uploaded_file):
-    file_type = validate_resource_file(uploaded_file)
-    fingerprint = sha256(uploaded_file)
+    file_type = None
+    fingerprint = None
 
-    if ResourceFile.objects.filter(sha256=fingerprint).exists():
-        raise serializers.ValidationError({
-            "file": "A resource with the same file content already exists."
-        })
+    if uploaded_file is not None:
+        file_type = validate_resource_file(uploaded_file)
+        fingerprint = sha256(uploaded_file)
+
+        if ResourceFile.objects.filter(sha256=fingerprint).exists():
+            raise serializers.ValidationError({
+                "file": "A resource with the same file content already exists."
+            })
 
     stored_file_name = None
     file_storage = None
@@ -34,27 +39,27 @@ def register_resource(*, user, resource_data, uploaded_file):
                 created_by=user,
                 **resource_data,
             )
+            if uploaded_file is not None:
+                new_file = ResourceFile(
+                    resource=resource,
+                    file_type=file_type,
+                    size_bytes=uploaded_file.size,
+                    sha256=fingerprint,
+                    version=1,
+                    is_active=True,
+                    uploaded_by=user,
+                )
 
-            new_file = ResourceFile(
-                resource=resource,
-                file_type=file_type,
-                size_bytes=uploaded_file.size,
-                sha256=fingerprint,
-                version=1,
-                is_active=True,
-                uploaded_by=user,
-            )
+                new_file.file.save(
+                    uploaded_file.name,
+                    uploaded_file,
+                    save=False,
+                )
 
-            new_file.file.save(
-                uploaded_file.name,
-                uploaded_file,
-                save=False,
-            )
+                file_storage = new_file.file.storage
+                stored_file_name = new_file.file.name
 
-            file_storage = new_file.file.storage
-            stored_file_name = new_file.file.name
-
-            new_file.save()
+                new_file.save()
 
         record_audit_event(
             actor=user,
@@ -145,6 +150,27 @@ def replace_resource_file(*, resource_id, user, uploaded_file, source=AuditLog.S
 
             new_file.is_active = True
             new_file.save(update_fields=["is_active"])
+
+            if active_file:
+                from apps.ai_search.models import ResourceChunk
+
+                ResourceChunk.objects.filter(
+                    resource_file=active_file
+                ).delete()
+
+        if active_file:
+            def cleanup_old_vector_points():
+                try:
+                    from apps.ai_search.services.vector_store import QdrantService
+
+                    QdrantService().delete_resource_points(active_file.pk)
+                except Exception:
+                    logger.exception(
+                        "Failed to clean Qdrant points for replaced resource file %s",
+                        active_file.pk,
+                    )
+
+            transaction.on_commit(cleanup_old_vector_points)
 
         record_audit_event(
             actor=user,
@@ -301,6 +327,11 @@ def archive_resource(
 def delete_resource(
     *, resource_id, user, source=AuditLog.Source.API
 ):
+    if not getattr(user, "is_super_admin", lambda: False)():
+        raise PermissionDenied(
+            "Only a Super Admin can permanently delete resources."
+        )
+
     resource = _locked_resource(resource_id)
     files = list(ResourceFile.objects.filter(resource=resource))
     file_snapshots = [

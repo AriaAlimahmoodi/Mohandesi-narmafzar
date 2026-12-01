@@ -7,7 +7,7 @@ from django.http import FileResponse, Http404
 from drf_spectacular.utils import extend_schema
 from drf_spectacular.types import OpenApiTypes
 from rest_framework import generics, permissions, status
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from .search import search_resources
@@ -101,6 +101,10 @@ class ResourceDetailView(generics.RetrieveUpdateDestroyAPIView):
 
     @transaction.atomic
     def perform_destroy(self, instance):
+        if not self.request.user.is_super_admin():
+            raise PermissionDenied(
+                "Only a Super Admin can permanently delete resources."
+            )
         delete_resource(resource_id=instance.pk, user=self.request.user)
 
 
