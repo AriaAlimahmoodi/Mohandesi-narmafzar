@@ -3,6 +3,8 @@ import logging
 import posixpath
 import stat
 import zipfile
+import uuid
+from django.db import transaction
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote
@@ -13,7 +15,7 @@ import pytesseract
 from django.utils import timezone
 from PIL import Image
 
-from apps.resources.models import ResourceFile
+from apps.resources.models import Resource, ResourceFile
 from apps.document_processing.models import OCRJob
 from apps.ai_search.services.indexing import (
     index_ocr_job,
@@ -209,36 +211,88 @@ def extract_pdf_text(file_path, language="fas+eng", dpi=200):
     return "\n\n".join(extracted_pages)
 
 
-def process_ocr_job(job):
-    job.status = OCRJob.Status.PROCESSING
-    job.started_at = timezone.now()
-    job.completed_at = None
-    job.error_message = ""
-    job.extracted_text = ""
-    job.indexing_status = OCRJob.IndexingStatus.NOT_STARTED
-    job.indexing_error = ""
 
-    job.save(
-        update_fields=[
-            "status",
-            "started_at",
-            "completed_at",
-            "error_message",
-            "extracted_text",
-            "indexing_status",
-            "indexing_error",
-        ]
-    )
+
+def process_ocr_job(job, lease_token=None):
+    job_id = job.pk
+
+    # Direct calls (for example, tests) may claim a pending job themselves.
+    if lease_token is None:
+        lease_token = uuid.uuid4()
+        with transaction.atomic():
+            locked_job = (
+                OCRJob.objects.select_for_update()
+                .filter(pk=job_id, status=OCRJob.Status.PENDING)
+                .first()
+            )
+            if locked_job is None:
+                return OCRJob.objects.filter(pk=job_id).first() or job
+
+            now = timezone.now()
+            locked_job.status = OCRJob.Status.PROCESSING
+            locked_job.started_at = now
+            locked_job.completed_at = None
+            locked_job.error_message = ""
+            locked_job.extracted_text = ""
+            locked_job.indexing_status = OCRJob.IndexingStatus.NOT_STARTED
+            locked_job.indexing_error = ""
+            locked_job.lease_token = lease_token
+            locked_job.heartbeat_at = now
+            locked_job.save(update_fields=[
+                "status", "started_at", "completed_at",
+                "error_message", "extracted_text",
+                "indexing_status", "indexing_error",
+                "lease_token", "heartbeat_at",
+            ])
+
+    def get_owned_job():
+        return OCRJob.objects.filter(
+            pk=job_id,
+            status__in=[
+                OCRJob.Status.PROCESSING,
+                OCRJob.Status.COMPLETED,
+            ],
+            lease_token=lease_token,
+        ).first()
+
+    def update_owned_job(**fields):
+        updated = OCRJob.objects.filter(
+            pk=job_id,
+            status__in=[
+                OCRJob.Status.PROCESSING,
+                OCRJob.Status.COMPLETED,
+            ],
+            lease_token=lease_token,
+        ).update(**fields)
+        if not updated:
+            return None
+        return get_owned_job()
+
+    current_job = get_owned_job()
+    if current_job is None:
+        return OCRJob.objects.filter(pk=job_id).first() or job
+
+    def job_resource_is_indexable():
+        return ResourceFile.objects.select_related("resource").filter(
+            pk=current_job.resource_file_id,
+            is_active=True,
+            resource__status=Resource.Status.PUBLISHED,
+        ).first()
 
     try:
-        resource_file = job.resource_file
+        resource_file = job_resource_is_indexable()
+        if resource_file is None:
+            raise OCRProcessingError(
+                "The resource file is no longer active or available for indexing."
+            )
 
         if not resource_file.file:
             raise OCRProcessingError("No file is attached to this resource.")
+
         if resource_file.file_type == ResourceFile.FileType.PDF:
             extracted_text = extract_pdf_text(
                 resource_file.file.path,
-                language=job.language,
+                language=current_job.language,
             )
         elif resource_file.file_type == ResourceFile.FileType.EPUB:
             extracted_text = extract_epub_text(resource_file.file.path)
@@ -250,25 +304,21 @@ def process_ocr_job(job):
                 "No readable text could be extracted from this file."
             )
 
-        job.extracted_text = extracted_text
-        job.status = OCRJob.Status.COMPLETED
-        job.completed_at = timezone.now()
-        job.error_message = ""
-
-        job.save(
-            update_fields=[
-                "extracted_text",
-                "status",
-                "completed_at",
-                "error_message",
-            ]
+        current_job = update_owned_job(
+            extracted_text=extracted_text,
+            status=OCRJob.Status.COMPLETED,
+            completed_at=timezone.now(),
+            error_message="",
         )
+        if current_job is None:
+            return OCRJob.objects.filter(pk=job_id).first() or job
+
         if resource_file.file_type == ResourceFile.FileType.EPUB:
             record_audit_event(
-                actor=job.created_by,
+                actor=current_job.created_by,
                 action="EPUB_TEXT_EXTRACTED",
                 target_type="OCRJob",
-                target_id=job.pk,
+                target_id=current_job.pk,
                 target_label=f"Resource file {resource_file.pk}",
                 source=AuditLog.Source.SYSTEM,
                 details={
@@ -278,57 +328,50 @@ def process_ocr_job(job):
             )
 
     except Exception as exc:
-        logger.exception("OCR processing failed for job %s", job.pk)
-
-        job.status = OCRJob.Status.FAILED
-        job.error_message = str(exc)
-        job.completed_at = timezone.now()
-
-        job.save(
-            update_fields=[
-                "status",
-                "error_message",
-                "completed_at",
-            ]
+        logger.exception("OCR processing failed for job %s", job_id)
+        failed_job = update_owned_job(
+            status=OCRJob.Status.FAILED,
+            error_message=str(exc),
+            completed_at=timezone.now(),
+            lease_token=None,
+            heartbeat_at=None,
         )
+        return failed_job or OCRJob.objects.filter(pk=job_id).first() or job
 
-        return job
-
-    job.indexing_status = OCRJob.IndexingStatus.PROCESSING
-    job.indexing_error = ""
-    job.save(
-        update_fields=[
-            "indexing_status",
-            "indexing_error",
-        ]
+    current_job = update_owned_job(
+        indexing_status=OCRJob.IndexingStatus.PROCESSING,
+        indexing_error="",
     )
+    if current_job is None:
+        return OCRJob.objects.filter(pk=job_id).first() or job
 
     try:
-        indexed_count = index_ocr_job(job)
+        if job_resource_is_indexable() is None:
+            raise OCRProcessingError(
+                "The resource file became unavailable before indexing."
+            )
 
-        job.indexing_status = OCRJob.IndexingStatus.COMPLETED
-        job.indexing_error = ""
-
+        indexed_count = index_ocr_job(current_job)
         logger.info(
             "OCR job %s indexed successfully: %s chunks",
-            job.pk,
+            job_id,
             indexed_count,
         )
+        indexing_fields = {
+            "indexing_status": OCRJob.IndexingStatus.COMPLETED,
+            "indexing_error": "",
+            "lease_token": None,
+            "heartbeat_at": None,
+        }
 
     except Exception as exc:
-        logger.exception(
-            "Indexing failed for OCR job %s",
-            job.pk,
-        )
+        logger.exception("Indexing failed for OCR job %s", job_id)
+        indexing_fields = {
+            "indexing_status": OCRJob.IndexingStatus.FAILED,
+            "indexing_error": str(exc),
+            "lease_token": None,
+            "heartbeat_at": None,
+        }
 
-        job.indexing_status = OCRJob.IndexingStatus.FAILED
-        job.indexing_error = str(exc)
-
-    job.save(
-        update_fields=[
-            "indexing_status",
-            "indexing_error",
-        ]
-    )
-
-    return job
+    updated_job = update_owned_job(**indexing_fields)
+    return updated_job or OCRJob.objects.filter(pk=job_id).first() or job
