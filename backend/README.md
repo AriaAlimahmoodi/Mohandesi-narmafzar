@@ -25,6 +25,9 @@ Resources follow `DRAFT -> PUBLISHED -> ARCHIVED`.
 - Generic resource updates require `expected_updated_at` and cannot change `status`. Publication and archive are separate audited operations.
 - Publication requires a current version timestamp, a non-blank title, a valid access policy, and an active, readable, supported file whose type, size, and SHA-256 match its stored metadata.
 - Archive is allowed for published resources. Repeating archive is idempotent.
+- Librarians may create, complete, publish, archive and manage resources within their scope, but only a Super Admin can permanently delete a resource.
+- A Librarian or registered user can create an incomplete draft; publication remains blocked until a title, access policy and valid active file are present.
+- OCR and vector indexing are only valid for active files belonging to published resources.
 - `DELETE /api/v1/resources/{id}/` permanently removes an authorized resource, its files, OCR jobs, chunks, grants, and other cascading relations. It records a `RESOURCE_DELETED` audit snapshot and attempts Qdrant cleanup before database deletion. File storage cleanup runs after transaction commit.
 
 Main resource endpoints:
@@ -55,6 +58,12 @@ Create an extraction job for an active file with:
 
 `POST /api/v1/resources/{resource_file_id}/ocr/`
 
+Retry a failed extraction or indexing job with:
+
+`POST /api/v1/ocr/{job_id}/retry/`
+
+Retry is restricted to Librarians and Super Admins with management scope for the resource. It resets the OCR and indexing state to pending and clears prior error text.
+
 The worker processes PDF text/OCR and EPUB XHTML/HTML text. EPUB extraction reads manifest documents in spine order without extracting archive paths to disk, rejects invalid archives, symbolic links, excessive entry counts, and archives expanding beyond the configured extraction limit. Extracted text is chunked and indexed using the existing Qdrant pipeline. The resource search path searches completed extraction jobs and applies the same READ permission checks to PDF and EPUB text.
 
 The worker claims pending jobs with database row locking. Run one job for diagnosis with `docker compose exec web python manage.py process_ocr_jobs --once`; the Compose worker normally polls continuously.
@@ -81,6 +90,75 @@ With `web` running:
 - OpenAPI schema: http://127.0.0.1:8000/api/schema/
 - Django admin: http://127.0.0.1:8000/admin/
 
+## Authentication and account security
+
+- `POST /api/v1/auth/register/` creates a registered user. Registration is throttled with `DRF_REGISTRATION_THROTTLE_RATE`.
+- `POST /api/v1/auth/login/` obtains access and refresh JWTs. Login is throttled with `DRF_LOGIN_THROTTLE_RATE`.
+- `POST /api/v1/auth/refresh/` rotates only the access-token contract as configured; existing refresh behavior is preserved.
+- `POST /api/v1/auth/password/change/` requires authentication and JSON fields `current_password` and `new_password`. Django password validators are applied and password values are never returned or written to the audit log.
+- A successful password change blacklists all outstanding refresh tokens for the user. Existing access tokens remain valid only until their configured JWT expiry; the system does not currently add access-token revocation state.
+- `POST /api/v1/auth/logout/` requires authentication and a `refresh` token. The refresh token is added to the JWT blacklist and cannot be refreshed again.
+
+Invalid or already-blacklisted refresh tokens return a validation response and are not exposed in logs.
+
+## Production security configuration
+
+For development, `DJANGO_ENV=development` and `DJANGO_DEBUG=False` are safe defaults. Development can use the local secret fallback.
+
+For production:
+
+- Set `DJANGO_ENV=production`.
+- Set a strong, externally managed `DJANGO_SECRET_KEY`; startup fails when it is missing.
+- Set `DJANGO_DEBUG=False`; startup fails if debug is enabled.
+- Set `DJANGO_ALLOWED_HOSTS` to an explicit comma-separated host list; wildcard hosts are rejected.
+- Set `DJANGO_SECURE_SSL_REDIRECT=True` behind HTTPS as appropriate.
+- Set `DJANGO_SECURE_HSTS_SECONDS` to a positive value only after HTTPS and domain rollout are verified.
+- Use secure cookies and HTTPS termination; the settings enforce secure cookies in production.
+- Keep database credentials and external-service credentials out of source control.
+
+Development throttling and environment limits are configurable with `DRF_LOGIN_THROTTLE_RATE`, `DRF_REGISTRATION_THROTTLE_RATE`, `DRF_ANON_THROTTLE_RATE`, and `DRF_USER_THROTTLE_RATE`.
+
+## Backup and restore
+
+Do not run destructive volume commands. The existing Compose volumes are `postgres_data` and `qdrant_data`.
+
+Create a PostgreSQL backup without stopping the stack:
+
+```bash
+docker compose exec -T db pg_dump -U library -d digital_library -Fc > digital_library.dump
+```
+
+Verify and restore it into an isolated test database first:
+
+```bash
+docker compose exec -T db createdb -U library digital_library_verify
+docker compose exec -T db pg_restore -U library -d digital_library_verify --clean --if-exists < digital_library.dump
+docker compose exec -T db psql -U library -d digital_library_verify -c "SELECT count(*) FROM django_migrations;"
+```
+
+Drop the verification database only after checking it:
+
+```bash
+docker compose exec -T db dropdb -U library digital_library_verify
+```
+
+Back up uploaded resource files from the backend media directory:
+
+```bash
+tar -czf digital-library-media.tgz -C backend/media .
+```
+
+Restore media into an isolated directory first and verify checksums and file counts before replacing live media:
+
+```bash
+mkdir verify-media
+tar -tzf digital-library-media.tgz
+tar -xzf digital-library-media.tgz -C verify-media
+find verify-media -type f -print0 | sort -z | xargs -0 sha256sum
+```
+
+Never restore only PostgreSQL or only media without verifying both against the same backup point.
+
 ## Checks, migrations, and tests
 
 Run Django checks and migration consistency checks in the web container:
@@ -95,7 +173,29 @@ Run focused tests or the full backend suite through Docker Compose:
 ```bash
 docker compose exec -T web python manage.py test apps.resources apps.access_control
 docker compose exec -T web python manage.py test apps.ai_search apps.document_processing
+docker compose exec -T web python manage.py test apps.resources.test_postgres_acceptance
 docker compose exec -T web python manage.py test
 ```
 
 Do not use `docker compose down -v` unless intentionally deleting development database and vector data.
+
+## Last verified backend test run
+
+Executed through Docker Compose on the `sprint-2/backend-foundation` branch:
+
+- Django check: passed, 0 issues
+- Migration check: passed, no model changes detected
+- Full suite: 296 tests, 296 passed, 0 failed, 0 errors, 0 skipped
+
+The suite uses mocked Ollama/Qdrant failure and OCR/indexing exceptions in tests that intentionally exercise fallback and failure states. Live external integration probes are listed separately below.
+
+## External integration verification
+
+On the current Docker environment:
+
+- PostgreSQL 19 was available and the real PostgreSQL concurrency acceptance tests passed.
+- Qdrant live upsert, search and point-delete operations passed.
+- Ollama was reachable and `bge-m3:latest` embedding plus `qwen3:4b` chat requests returned HTTP 200.
+- Tesseract 5.5.0 recognized text from the existing OCR image.
+- Live PDF text extraction returned 1963 characters from `downloaded_resource.pdf`.
+- GitHub Actions was not executed in GitHub; live workflow status remains unverified.
