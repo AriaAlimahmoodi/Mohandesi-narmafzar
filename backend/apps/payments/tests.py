@@ -4,7 +4,9 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
+from unittest.mock import patch
 
+from apps.access_control.models import AuditLog
 from apps.subscriptions.models import SubscriptionPlan, UserSubscription
 from .models import Payment
 
@@ -190,6 +192,73 @@ class PaymentAPITests(TestCase):
 
         self.assertEqual(payment.status, Payment.Status.SUCCESS)
         self.assertIsNotNone(payment.subscription)
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action__in=("PAYMENT_SUCCEEDED", "SUBSCRIPTION_ACTIVATED"),
+                target_id__in=(str(payment.pk), str(payment.subscription_id)),
+            ).count(),
+            2,
+        )
+
+    def test_failed_payment_is_audited_without_creating_subscription(self):
+        payment_data = self.create_payment()
+        response = self.complete_payment(payment_data, outcome="failed")
+
+        self.assertEqual(response.status_code, 200)
+        payment = Payment.objects.get(
+            authority=payment_data["payment"]["authority"]
+        )
+        self.assertEqual(payment.status, Payment.Status.FAILED)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action="PAYMENT_FAILED",
+                target_id=str(payment.pk),
+            ).exists()
+        )
+        self.assertFalse(
+            AuditLog.objects.filter(
+                action="SUBSCRIPTION_ACTIVATED",
+            ).exists()
+        )
+
+    @patch(
+        "apps.payments.services.record_audit_event",
+        side_effect=RuntimeError("Audit unavailable"),
+    )
+    def test_successful_payment_rolls_back_if_audit_fails(self, mock_audit):
+        payment_data = self.create_payment()
+        authority = payment_data["payment"]["authority"]
+
+        with self.assertRaises(RuntimeError):
+            self.complete_payment(payment_data)
+
+        payment = Payment.objects.get(authority=authority)
+        self.assertEqual(payment.status, Payment.Status.PENDING)
+        self.assertIsNone(payment.subscription)
+        self.assertEqual(UserSubscription.objects.count(), 0)
+        self.assertFalse(
+            AuditLog.objects.filter(
+                action__in=("PAYMENT_SUCCEEDED", "SUBSCRIPTION_ACTIVATED"),
+            ).exists()
+        )
+
+    @patch(
+        "apps.payments.services.record_audit_event",
+        side_effect=RuntimeError("Audit unavailable"),
+    )
+    def test_failed_payment_rolls_back_if_audit_fails(self, mock_audit):
+        payment_data = self.create_payment()
+        authority = payment_data["payment"]["authority"]
+
+        with self.assertRaises(RuntimeError):
+            self.complete_payment(payment_data, outcome="failed")
+
+        payment = Payment.objects.get(authority=authority)
+        self.assertEqual(payment.status, Payment.Status.PENDING)
+        self.assertEqual(payment.gateway_reference, "")
+        self.assertFalse(
+            AuditLog.objects.filter(action="PAYMENT_FAILED").exists()
+        )
 
     def test_invalid_gateway_token_is_rejected(self):
         payment_data = self.create_payment()

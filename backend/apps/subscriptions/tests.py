@@ -5,6 +5,7 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
+from unittest.mock import patch
 
 from .models import SubscriptionPlan, UserSubscription
 from .services import expire_due_subscriptions
@@ -442,6 +443,58 @@ class AdminSubscriptionAPITests(TestCase):
             ).exists()
         )
 
+    def test_renew_expired_subscription_starts_from_renewal_time(self):
+        subscription = UserSubscription.objects.create(
+            user=self.user,
+            plan=self.plan,
+            start_date=timezone.now() - timedelta(days=40),
+            end_date=timezone.now() - timedelta(days=10),
+            status=UserSubscription.Status.EXPIRED,
+        )
+
+        before = timezone.now()
+        response = self.client.post(
+            f"/api/v1/admin/subscriptions/{subscription.pk}/renew/",
+            {},
+            format="json",
+            HTTP_HOST="localhost",
+        )
+        after = timezone.now()
+
+        self.assertEqual(response.status_code, 200)
+        subscription.refresh_from_db()
+        self.assertEqual(subscription.status, UserSubscription.Status.ACTIVE)
+        expected_start = before + timedelta(days=self.plan.duration_days)
+        expected_end = after + timedelta(days=self.plan.duration_days)
+        self.assertGreaterEqual(subscription.end_date, expected_start)
+        self.assertLessEqual(subscription.end_date, expected_end)
+
+    def test_renew_cancelled_subscription_starts_from_renewal_time(self):
+        subscription = UserSubscription.objects.create(
+            user=self.user,
+            plan=self.plan,
+            start_date=timezone.now() - timedelta(days=5),
+            end_date=timezone.now() + timedelta(days=25),
+            status=UserSubscription.Status.CANCELLED,
+        )
+
+        before = timezone.now()
+        response = self.client.post(
+            f"/api/v1/admin/subscriptions/{subscription.pk}/renew/",
+            {},
+            format="json",
+            HTTP_HOST="localhost",
+        )
+        after = timezone.now()
+
+        self.assertEqual(response.status_code, 200)
+        subscription.refresh_from_db()
+        self.assertEqual(subscription.status, UserSubscription.Status.ACTIVE)
+        expected_start = before + timedelta(days=self.plan.duration_days)
+        expected_end = after + timedelta(days=self.plan.duration_days)
+        self.assertGreaterEqual(subscription.end_date, expected_start)
+        self.assertLessEqual(subscription.end_date, expected_end)
+
     def test_admin_can_cancel_subscription_and_audit_is_recorded(self):
         subscription = UserSubscription.objects.create(
             user=self.user,
@@ -495,6 +548,34 @@ class AdminSubscriptionAPITests(TestCase):
         self.assertEqual(
             subscription.status,
             UserSubscription.Status.ACTIVE,
+        )
+
+    @patch(
+        "apps.subscriptions.views.record_audit_event",
+        side_effect=RuntimeError("Audit unavailable"),
+    )
+    def test_plan_creation_rolls_back_if_audit_fails(self, mock_audit):
+        with self.assertRaises(RuntimeError):
+            self.client.post(
+                "/api/v1/admin/subscription-plans/",
+                {
+                    "name": "Rollback Plan",
+                    "duration_days": 30,
+                    "price": 50000,
+                    "is_active": True,
+                },
+                format="json",
+                HTTP_HOST="localhost",
+            )
+
+        self.assertFalse(
+            SubscriptionPlan.objects.filter(name="Rollback Plan").exists()
+        )
+        self.assertFalse(
+            AuditLog.objects.filter(
+                action="SUBSCRIPTION_PLAN_CREATED",
+                target_label="Rollback Plan",
+            ).exists()
         )
 
 
