@@ -576,6 +576,151 @@ class ResourceLifecycleTests(TestCase):
                     collection_name=test_collection
                 )
 
+
+    def test_librarian_cannot_access_another_librarians_draft(self):
+        other_librarian = User.objects.create_user(
+            username="another_lifecycle_librarian",
+            password="password123",
+            role=User.Role.LIBRARIAN,
+        )
+        resource = self.create_resource()
+        self.client.force_authenticate(user=other_librarian)
+
+        list_response = self.client.get("/api/v1/resources/")
+        detail_response = self.client.get(
+            f"/api/v1/resources/{resource.pk}/"
+        )
+        update_response = self.client.patch(
+            f"/api/v1/resources/{resource.pk}/",
+            {
+                "title": "Unauthorized update",
+                "expected_updated_at": resource.updated_at.isoformat(),
+            },
+            format="json",
+        )
+        publish_response = self.client.post(
+            f"/api/v1/resources/{resource.pk}/publish/",
+            {"expected_updated_at": resource.updated_at.isoformat()},
+            format="json",
+        )
+        archive_response = self.client.post(
+            f"/api/v1/resources/{resource.pk}/archive/",
+            {"expected_updated_at": resource.updated_at.isoformat()},
+            format="json",
+        )
+
+        self.assertEqual(list_response.status_code, 200)
+        self.assertNotIn(
+            resource.pk, [item["id"] for item in list_response.data]
+        )
+        self.assertEqual(detail_response.status_code, 404)
+        self.assertEqual(update_response.status_code, 404)
+        self.assertEqual(publish_response.status_code, 404)
+        self.assertEqual(archive_response.status_code, 404)
+
+        resource.refresh_from_db()
+        self.assertEqual(resource.title, "Lifecycle resource")
+        self.assertEqual(resource.status, Resource.Status.DRAFT)
+
+    def test_librarian_can_manage_another_librarians_resource_with_valid_grant(self):
+        other_librarian = User.objects.create_user(
+            username="granted_lifecycle_librarian",
+            password="password123",
+            role=User.Role.LIBRARIAN,
+        )
+        resource = self.create_resource(
+            user=self.librarian,
+        )
+        AccessGrant.objects.create(
+            user=other_librarian,
+            resource=resource,
+            operation=AccessGrant.Operation.MANAGE_RESOURCE,
+            created_by=self.librarian,
+        )
+        self.client.force_authenticate(user=other_librarian)
+
+        list_response = self.client.get("/api/v1/resources/")
+        detail_response = self.client.get(
+            f"/api/v1/resources/{resource.pk}/"
+        )
+        update_response = self.client.patch(
+            f"/api/v1/resources/{resource.pk}/",
+            {
+                "title": "Updated by granted librarian",
+                "expected_updated_at": resource.updated_at.isoformat(),
+            },
+            format="json",
+        )
+
+        self.assertEqual(list_response.status_code, 200)
+        self.assertIn(
+            resource.pk, [item["id"] for item in list_response.data]
+        )
+        self.assertEqual(detail_response.status_code, 200)
+        self.assertEqual(update_response.status_code, 200)
+
+        resource.refresh_from_db()
+        self.assertEqual(resource.title, "Updated by granted librarian")
+
+    def test_expired_manage_grant_does_not_expose_another_librarians_draft(self):
+        other_librarian = User.objects.create_user(
+            username="expired_grant_librarian",
+            password="password123",
+            role=User.Role.LIBRARIAN,
+        )
+        resource = self.create_resource(
+            user=self.librarian,
+        )
+        AccessGrant.objects.create(
+            user=other_librarian,
+            resource=resource,
+            operation=AccessGrant.Operation.MANAGE_RESOURCE,
+            valid_until=timezone.now() - timedelta(seconds=1),
+            created_by=self.librarian,
+        )
+        self.client.force_authenticate(user=other_librarian)
+
+        list_response = self.client.get("/api/v1/resources/")
+        detail_response = self.client.get(
+            f"/api/v1/resources/{resource.pk}/"
+        )
+
+        self.assertEqual(list_response.status_code, 200)
+        self.assertNotIn(
+            resource.pk, [item["id"] for item in list_response.data]
+        )
+        self.assertEqual(detail_response.status_code, 404)
+
+    def test_public_metadata_does_not_grant_management_to_another_librarian(self):
+        other_librarian = User.objects.create_user(
+            username="public_resource_librarian",
+            password="password123",
+            role=User.Role.LIBRARIAN,
+        )
+        resource = self.create_resource(
+            status=Resource.Status.PUBLISHED,
+            user=self.librarian,
+        )
+        self.client.force_authenticate(user=other_librarian)
+
+        detail_response = self.client.get(
+            f"/api/v1/resources/{resource.pk}/"
+        )
+        update_response = self.client.patch(
+            f"/api/v1/resources/{resource.pk}/",
+            {
+                "title": "Unauthorized public resource update",
+                "expected_updated_at": resource.updated_at.isoformat(),
+            },
+            format="json",
+        )
+
+        self.assertEqual(detail_response.status_code, 200)
+        self.assertEqual(update_response.status_code, 403)
+
+        resource.refresh_from_db()
+        self.assertEqual(resource.title, "Lifecycle resource")
+
     def test_librarian_cannot_permanently_delete_resource(self):
         resource = self.create_resource()
         self.client.force_authenticate(user=self.librarian)
