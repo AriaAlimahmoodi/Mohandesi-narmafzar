@@ -18,6 +18,7 @@ from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import SimpleTestCase, TestCase, override_settings
+from django.urls import reverse
 from django.test.utils import CaptureQueriesContext
 from rest_framework import serializers
 from rest_framework.test import APIClient
@@ -1468,6 +1469,59 @@ class ResourceSearchTests(TestCase):
         resource.save(update_fields=["status"])
         archived = self.client.get(self.url, {"q": "unique epub needle"})
         self.assertEqual(archived.data["count"], 0)
+
+    def test_grant_revocation_immediately_blocks_search_and_download(self):
+        resource = self.create_resource("Revocation Integration Resource")
+        resource_file = self.create_file(resource)
+        self.create_ocr(
+            resource_file,
+            "revocation unique searchable phrase",
+        )
+
+        read_grant = AccessGrant.objects.create(
+            user=self.user,
+            resource=resource,
+            operation=AccessGrant.Operation.READ,
+            created_by=self.admin,
+        )
+        download_grant = AccessGrant.objects.create(
+            user=self.user,
+            resource=resource,
+            operation=AccessGrant.Operation.DOWNLOAD,
+            created_by=self.admin,
+        )
+
+        search_before = self.client.get(
+            self.url,
+            {"q": "revocation unique searchable phrase"},
+        )
+        self.assertEqual(search_before.status_code, 200)
+        self.assertEqual(search_before.data["count"], 1)
+
+        download_url = (
+            f"/api/v1/resources/{resource.pk}/files/"
+            f"{resource_file.pk}/download/"
+        )
+        download_before = self.client.get(download_url)
+        self.assertEqual(download_before.status_code, 200)
+
+        self.client.force_authenticate(user=self.admin)
+        for grant in (read_grant, download_grant):
+            revoke_response = self.client.delete(
+                reverse("access-grant-detail", kwargs={"pk": grant.pk})
+            )
+            self.assertEqual(revoke_response.status_code, 204)
+
+        self.client.force_authenticate(user=self.user)
+        search_after = self.client.get(
+            self.url,
+            {"q": "revocation unique searchable phrase"},
+        )
+        self.assertEqual(search_after.status_code, 200)
+        self.assertEqual(search_after.data["count"], 0)
+
+        download_after = self.client.get(download_url)
+        self.assertEqual(download_after.status_code, 404)
 
     def test_admin_can_filter_drafts_by_processing_status(self):
         draft = self.create_resource(
