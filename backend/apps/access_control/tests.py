@@ -254,3 +254,70 @@ class ResourceAccessTests(TestCase):
                 AccessGrant.Operation.VIEW_METADATA,
             )
         )
+
+    def test_revoked_direct_grant_takes_effect_immediately(self):
+        grant = self.create_grant(user=self.user)
+        self.assertTrue(
+            can_access_resource(
+                self.user, self.resource, AccessGrant.Operation.DOWNLOAD
+            )
+        )
+        grant.delete()
+        self.assertFalse(
+            can_access_resource(
+                self.user, self.resource, AccessGrant.Operation.DOWNLOAD
+            )
+        )
+
+    def test_removed_group_member_takes_effect_immediately(self):
+        group = AccessGroup.objects.create(name="Revocable Researchers")
+        membership = AccessGroupMembership.objects.create(
+            group=group,
+            user=self.user,
+        )
+        grant = self.create_grant(group=group)
+        self.assertTrue(
+            can_access_resource(
+                self.user, self.resource, AccessGrant.Operation.DOWNLOAD
+            )
+        )
+        membership.delete()
+        self.assertFalse(
+            can_access_resource(
+                self.user, self.resource, AccessGrant.Operation.DOWNLOAD
+            )
+        )
+        grant.delete()
+
+    def test_cancelled_subscription_takes_effect_immediately(self):
+        self.resource.access_policy = Resource.AccessPolicy.SUBSCRIPTION_LIMITED
+        self.resource.save()
+        plan = SubscriptionPlan.objects.create(
+            name="Immediately Revocable Plan",
+            duration_days=30,
+        )
+        SubscriptionPlanResource.objects.create(
+            plan=plan,
+            resource=self.resource,
+            operation=AccessGrant.Operation.DOWNLOAD,
+        )
+        now = timezone.now()
+        subscription = UserSubscription.objects.create(
+            user=self.user,
+            plan=plan,
+            start_date=now - timedelta(days=1),
+            end_date=now + timedelta(days=10),
+            status=UserSubscription.Status.ACTIVE,
+        )
+        self.assertTrue(
+            can_access_resource(
+                self.user, self.resource, AccessGrant.Operation.DOWNLOAD
+            )
+        )
+        subscription.status = UserSubscription.Status.CANCELLED
+        subscription.save(update_fields=["status"])
+        self.assertFalse(
+            can_access_resource(
+                self.user, self.resource, AccessGrant.Operation.DOWNLOAD
+            )
+        )

@@ -267,6 +267,37 @@ class ResourceLifecycleTests(TestCase):
             uploaded_by=self.librarian,
         )
 
+    def test_librarian_can_create_fileless_draft(self):
+        self.client.force_authenticate(user=self.librarian)
+        response = self.client.post(
+            "/api/v1/resources/",
+            {
+                "title": "Incomplete draft",
+                "language": "fa",
+                "access_policy": Resource.AccessPolicy.PUBLIC,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        resource = Resource.objects.get(pk=response.data["id"])
+        self.assertEqual(resource.status, Resource.Status.DRAFT)
+        self.assertFalse(resource.files.exists())
+
+    def test_fileless_draft_cannot_be_published(self):
+        resource = self.create_resource()
+        self.client.force_authenticate(user=self.librarian)
+
+        response = self.client.post(
+            f"/api/v1/resources/{resource.pk}/publish/",
+            {"expected_updated_at": resource.updated_at.isoformat()},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        resource.refresh_from_db()
+        self.assertEqual(resource.status, Resource.Status.DRAFT)
+
     def test_librarian_can_list_and_retrieve_owned_draft(self):
         resource = self.create_resource()
         self.client.force_authenticate(user=self.librarian)
@@ -400,7 +431,12 @@ class ResourceLifecycleTests(TestCase):
         self.assertEqual(response.status_code, 403)
 
     @patch("apps.ai_search.services.vector_store.QdrantService.delete_resource_points")
-    def test_librarian_delete_cleans_related_data_and_audits(self, delete_points):
+    def test_super_admin_delete_cleans_related_data_and_audits(self, delete_points):
+        admin = User.objects.create_user(
+            username="delete_admin",
+            password="password123",
+            role=User.Role.ADMIN,
+        )
         resource = self.create_resource()
         resource_file = ResourceFile.objects.create(
             resource=resource,
@@ -428,7 +464,7 @@ class ResourceLifecycleTests(TestCase):
         stored_name = resource_file.file.name
         storage = resource_file.file.storage
         self.assertTrue(storage.exists(stored_name))
-        self.client.force_authenticate(user=self.librarian)
+        self.client.force_authenticate(user=admin)
 
         with self.captureOnCommitCallbacks(execute=True):
             response = self.client.delete(
@@ -446,6 +482,17 @@ class ResourceLifecycleTests(TestCase):
             action="RESOURCE_DELETED", target_id=str(resource.pk)
         )
         self.assertEqual(audit.details["file_ids"], [resource_file.pk])
+
+    def test_librarian_cannot_permanently_delete_resource(self):
+        resource = self.create_resource()
+        self.client.force_authenticate(user=self.librarian)
+
+        response = self.client.delete(
+            f"/api/v1/resources/{resource.pk}/"
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(Resource.objects.filter(pk=resource.pk).exists())
 
     def test_regular_user_cannot_delete_resource(self):
         resource = self.create_resource()
@@ -1321,6 +1368,80 @@ class ResourceSearchTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["count"], 0)
+
+    def test_stable_title_sort_paginates_without_duplicate_or_missing_results(self):
+        resources = [
+            self.create_resource("Same Title")
+            for _ in range(5)
+        ]
+
+        first = self.client.get(
+            self.url,
+            {"q": "Same Title", "sort": "title", "page": 1, "page_size": 2},
+        )
+        second = self.client.get(
+            self.url,
+            {"q": "Same Title", "sort": "title", "page": 2, "page_size": 2},
+        )
+        third = self.client.get(
+            self.url,
+            {"q": "Same Title", "sort": "title", "page": 3, "page_size": 2},
+        )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(third.status_code, 200)
+        first_ids = [item["id"] for item in first.data["results"]]
+        second_ids = [item["id"] for item in second.data["results"]]
+        third_ids = [item["id"] for item in third.data["results"]]
+        self.assertEqual(len(first_ids), 2)
+        self.assertEqual(len(second_ids), 2)
+        self.assertFalse(set(first_ids) & set(second_ids))
+        self.assertFalse(set(first_ids) & set(third_ids))
+        self.assertFalse(set(second_ids) & set(third_ids))
+        self.assertEqual(
+            set(first_ids + second_ids + third_ids),
+            {resource.pk for resource in resources},
+        )
+
+    def test_invalid_search_page_is_rejected(self):
+        self.create_resource("Page Test")
+
+        response = self.client.get(
+            self.url,
+            {"page": "not-an-integer"},
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_language_filter_uses_or_for_multiple_values(self):
+        persian = self.create_resource("Persian Language")
+        persian.language = "fa"
+        persian.save(update_fields=["language"])
+        english = self.create_resource("English Language")
+        english.language = "en"
+        english.save(update_fields=["language"])
+
+        response = self.client.get(
+            self.url,
+            {"language": ["fa", "en"]},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        returned_ids = {item["id"] for item in response.data["results"]}
+        self.assertIn(persian.pk, returned_ids)
+        self.assertIn(english.pk, returned_ids)
+
+    def test_spelling_suggestion_is_returned_from_visible_metadata(self):
+        self.create_resource("\u0628\u0631\u0646\u0627\u0645\u0647 \u06a9\u062a\u0627\u0628\u062e\u0627\u0646\u0647")
+
+        response = self.client.get(
+            self.url,
+            {"q": "\u06a9\u062a\u0628\u0627\u0628\u062e\u0627\u0646\u0647"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["spelling_suggestions"])
 
     def test_diacritics_are_ignored_in_search(self):
         resource = self.create_resource(
