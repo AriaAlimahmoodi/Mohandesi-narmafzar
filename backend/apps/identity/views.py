@@ -1,4 +1,4 @@
-﻿from django.db import transaction
+from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, permissions, serializers
@@ -6,7 +6,15 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework_simplejwt.views import TokenObtainPairView
+from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.settings import api_settings
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.token_blacklist.models import (
+    BlacklistedToken,
+    OutstandingToken,
+)
 
 from apps.access_control.api_permissions import IsSuperAdmin
 from apps.access_control.audit import record_audit_event
@@ -17,6 +25,7 @@ from .serializers import (
     RegisterSerializer,
     MeSerializer,
     LibraryTokenSerializer,
+    PasswordChangeSerializer,
 )
 from .admin_serializers import (
     AdminUserSerializer,
@@ -28,11 +37,74 @@ from .admin_serializers import (
 class RegisterView(generics.CreateAPIView):
     serializer_class = RegisterSerializer
     permission_classes = [permissions.AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "registration"
 
 
 class LoginView(TokenObtainPairView):
     serializer_class = LibraryTokenSerializer
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "login"
 
+
+class PasswordChangeView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        serializer = PasswordChangeSerializer(
+            data=request.data,
+            context={"request": request},
+        )
+        serializer.is_valid(raise_exception=True)
+        user = request.user
+        with transaction.atomic():
+            user.set_password(serializer.validated_data["new_password"])
+            user.save(update_fields=["password"])
+
+            outstanding_tokens = OutstandingToken.objects.filter(user=user)
+            for outstanding in outstanding_tokens:
+                BlacklistedToken.objects.get_or_create(token=outstanding)
+
+            record_audit_event(
+                actor=user,
+                action="PASSWORD_CHANGED",
+                target_type="User",
+                target_id=user.pk,
+                target_label=user.display_name or user.username,
+                source=AuditLog.Source.API,
+            )
+
+        return Response({"detail": "Password changed successfully."})
+
+
+class LogoutView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        refresh = request.data.get("refresh")
+        if not refresh:
+            raise serializers.ValidationError({"refresh": "This field is required."})
+
+        try:
+            token = RefreshToken(str(refresh))
+            token_user_id = token.get(api_settings.USER_ID_CLAIM)
+
+            if (
+                token_user_id is None
+                or str(token_user_id) != str(request.user.pk)
+            ):
+                raise serializers.ValidationError({
+                    "refresh": "This refresh token does not belong to the authenticated user."
+                })
+
+            token.blacklist()
+
+        except (TokenError, ValueError, TypeError):
+            raise serializers.ValidationError({
+                "refresh": "The refresh token is invalid or already invalidated."
+            })
+
+        return Response({"detail": "Successfully logged out."})
 
 class CurrentUserView(generics.RetrieveAPIView):
     serializer_class = MeSerializer

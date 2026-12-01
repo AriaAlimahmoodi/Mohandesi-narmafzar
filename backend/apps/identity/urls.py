@@ -8,6 +8,8 @@ from .views import (
     AdminUserListCreateView,
     AdminUserDetailView,
     AdminUserStatusView,
+    PasswordChangeView,
+    LogoutView,
 )
 
 
@@ -26,6 +28,16 @@ urlpatterns = [
         "auth/refresh/",
         TokenRefreshView.as_view(),
         name="auth-refresh",
+    ),
+    path(
+        "auth/logout/",
+        LogoutView.as_view(),
+        name="auth-logout",
+    ),
+    path(
+        "auth/password/change/",
+        PasswordChangeView.as_view(),
+        name="auth-password-change",
     ),
     path(
         "users/me/",
