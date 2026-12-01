@@ -13,3 +13,4 @@ Pillow>=11.3,<14
 
 httpx>=0.28,<1
 qdrant-client>=1.15,<2
+django-redis>=5.4,<7
