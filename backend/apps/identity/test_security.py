@@ -1,5 +1,6 @@
 from unittest.mock import patch
 from django.core.cache import cache
+from django.test import override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -159,6 +160,7 @@ class PasswordAndLogoutSecurityTests(APITestCase):
         self.assertEqual(response.status_code, 400)
 
 
+@override_settings(CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "identity-throttle-tests"}})
 class IdentityThrottlingTests(APITestCase):
     def setUp(self):
         cache.clear()

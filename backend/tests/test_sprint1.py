@@ -27,7 +27,7 @@ def test_librarian_can_register_pdf():
     f=io.BytesIO(b"%PDF-1.7\nminimal"); f.name="book.pdf"
     r=c.post("/api/v1/resources/",{"title":"Book","file":f},format="multipart"); assert r.status_code==201
 @pytest.mark.django_db
-def test_public_file_download_requires_published_resource():
+def test_public_resource_download_requires_explicit_grant():
     librarian = User.objects.create_user(
         username="download_librarian",
         password="strong-pass-123",
@@ -65,16 +65,14 @@ def test_public_file_download_requires_published_resource():
     response = guest_client.get(download_url)
     assert response.status_code == 404
 
-    # Published public resources must be downloadable by guests.
+    # Public visibility allows metadata access, not anonymous file downloads.
     resource.status = Resource.Status.PUBLISHED
     resource.access_policy = Resource.AccessPolicy.PUBLIC
     resource.save()
 
     response = guest_client.get(download_url)
 
-    assert response.status_code == 200
-    assert response["Content-Type"] == "application/pdf"
-    assert b"".join(response.streaming_content) == b"%PDF-1.7\nminimal test pdf"
+    assert response.status_code == 404
 @pytest.mark.django_db
 def test_invalid_file_extension_is_rejected():
     user = User.objects.create_user(

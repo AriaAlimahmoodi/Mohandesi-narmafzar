@@ -1,4 +1,5 @@
 import hashlib
+import os
 import io
 import json
 import re
@@ -10,6 +11,7 @@ from django.utils import timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from unittest.mock import patch
+from unittest import skipUnless
 
 from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
@@ -482,6 +484,97 @@ class ResourceLifecycleTests(TestCase):
             action="RESOURCE_DELETED", target_id=str(resource.pk)
         )
         self.assertEqual(audit.details["file_ids"], [resource_file.pk])
+
+    @skipUnless(
+        os.getenv("RUN_QDRANT_INTEGRATION_TESTS") == "1",
+        "Set RUN_QDRANT_INTEGRATION_TESTS=1 to run the real Qdrant integration test.",
+    )
+    def test_resource_delete_removes_real_qdrant_points(self):
+        import apps.ai_search.services.vector_store as vector_store_module
+
+        admin = User.objects.create_user(
+            username="qdrant_delete_admin",
+            password="password123",
+            role=User.Role.ADMIN,
+        )
+
+        resource = self.create_resource()
+        resource_file = self.add_valid_pdf(resource)
+
+        test_collection = f"resource_chunks_test_{uuid.uuid4().hex}"
+        vector_store = vector_store_module.QdrantService()
+        collection_created = False
+
+        point_id = uuid.uuid4()
+        point_filter = vector_store_module.models.Filter(
+            must=[
+                vector_store_module.models.FieldCondition(
+                    key="resource_file_id",
+                    match=vector_store_module.models.MatchValue(
+                        value=resource_file.pk
+                    ),
+                )
+            ]
+        )
+
+        try:
+            with patch(
+                "apps.ai_search.services.vector_store.COLLECTION_NAME",
+                test_collection,
+            ):
+                vector_store.ensure_collection()
+                collection_created = True
+
+                vector_store.upsert_point(
+                    point_id,
+                    [0.01] * 1024,
+                    {
+                        "resource_file_id": resource_file.pk,
+                        "resource_id": resource.pk,
+                        "test_marker": "sprint2_qdrant_cleanup",
+                    },
+                )
+
+                before = vector_store.client.scroll(
+                    collection_name=test_collection,
+                    scroll_filter=point_filter,
+                    limit=10,
+                    with_payload=True,
+                )[0]
+
+                self.assertTrue(
+                    any(str(point.id) == str(point_id) for point in before)
+                )
+
+                self.client.force_authenticate(user=admin)
+
+                with self.captureOnCommitCallbacks(execute=True):
+                    response = self.client.delete(
+                        f"/api/v1/resources/{resource.pk}/"
+                    )
+
+                self.assertEqual(response.status_code, 204)
+
+                after = vector_store.client.scroll(
+                    collection_name=test_collection,
+                    scroll_filter=point_filter,
+                    limit=10,
+                    with_payload=True,
+                )[0]
+
+                self.assertFalse(
+                    any(str(point.id) == str(point_id) for point in after)
+                )
+
+                self.assertFalse(
+                    ResourceFile.objects.filter(pk=resource_file.pk).exists()
+                )
+
+        finally:
+            if collection_created:
+                vector_store.client.delete_collection(
+                    collection_name=test_collection
+                )
 
     def test_librarian_cannot_permanently_delete_resource(self):
         resource = self.create_resource()
