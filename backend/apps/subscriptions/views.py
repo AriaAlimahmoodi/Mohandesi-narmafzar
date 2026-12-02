@@ -7,6 +7,7 @@ from rest_framework import generics, permissions, status
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from drf_spectacular.utils import extend_schema
 
 from apps.access_control.api_permissions import IsSuperAdmin
 from apps.access_control.audit import record_audit_event
@@ -253,6 +254,11 @@ class AdminSubscriptionListCreateView(generics.ListCreateAPIView):
 class AdminSubscriptionActionView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(
+        operation_id="admin_subscription_action",
+        request=None,
+        responses={200: UserSubscriptionSerializer},
+    )
     @transaction.atomic
     def post(self, request, subscription_id, action):
         subscription = get_object_or_404(

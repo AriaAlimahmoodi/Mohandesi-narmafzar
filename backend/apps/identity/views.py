@@ -6,6 +6,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from drf_spectacular.utils import extend_schema, inline_serializer
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework_simplejwt.views import TokenObtainPairView
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -50,6 +51,15 @@ class LoginView(TokenObtainPairView):
 class PasswordChangeView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @extend_schema(
+        request=PasswordChangeSerializer,
+        responses={
+            200: inline_serializer(
+                name="PasswordChangeResponse",
+                fields={"detail": serializers.CharField()},
+            ),
+        },
+    )
     def post(self, request):
         serializer = PasswordChangeSerializer(
             data=request.data,
@@ -80,6 +90,18 @@ class PasswordChangeView(APIView):
 class LogoutView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @extend_schema(
+        request=inline_serializer(
+            name="LogoutRequest",
+            fields={"refresh": serializers.CharField()},
+        ),
+        responses={
+            200: inline_serializer(
+                name="LogoutResponse",
+                fields={"detail": serializers.CharField()},
+            ),
+        },
+    )
     def post(self, request):
         refresh = request.data.get("refresh")
         if not refresh:
@@ -204,6 +226,10 @@ class AdminUserDetailView(generics.RetrieveUpdateAPIView):
 class AdminUserStatusView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(
+        request=AdminUserStatusSerializer,
+        responses={200: AdminUserSerializer},
+    )
     def patch(self, request, pk):
         user = get_object_or_404(User, pk=pk)
 

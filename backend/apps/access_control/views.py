@@ -1,7 +1,8 @@
 ﻿from django.db import transaction
 from django.shortcuts import get_object_or_404
 
-from rest_framework import generics, status
+from rest_framework import generics, serializers, status
+from drf_spectacular.utils import extend_schema, inline_serializer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -93,6 +94,27 @@ class AccessGroupDetailView(generics.RetrieveUpdateDestroyAPIView):
 class AccessGroupMembershipView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(
+        request=None,
+        responses={
+            201: inline_serializer(
+                name="AccessGroupMembershipCreated",
+                fields={
+                    "detail": serializers.CharField(),
+                    "group_id": serializers.IntegerField(),
+                    "user_id": serializers.IntegerField(),
+                },
+            ),
+            200: inline_serializer(
+                name="AccessGroupMembershipAlreadyExists",
+                fields={
+                    "detail": serializers.CharField(),
+                    "group_id": serializers.IntegerField(),
+                    "user_id": serializers.IntegerField(),
+                },
+            ),
+        },
+    )
     @transaction.atomic
     def post(self, request, group_id, user_id):
         group = get_object_or_404(AccessGroup, pk=group_id)
@@ -131,6 +153,10 @@ class AccessGroupMembershipView(APIView):
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
+    @extend_schema(
+        request=None,
+        responses={204: None},
+    )
     @transaction.atomic
     def delete(self, request, group_id, user_id):
         membership = get_object_or_404(
