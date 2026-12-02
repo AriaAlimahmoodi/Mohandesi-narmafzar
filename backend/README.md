@@ -1,4 +1,4 @@
-﻿# Digital Library Backend
+# Digital Library Backend
 
 Django REST Framework backend for the digital library. This document covers backend behavior only. Run commands from this directory (`backend`).
 
@@ -181,13 +181,32 @@ Do not use `docker compose down -v` unless intentionally deleting development da
 
 ## Last verified backend test run
 
-Executed through Docker Compose on the `sprint-2/backend-foundation` branch:
+Verification branch: `sprint-2/backend-foundation`
+Verified commit: `cc0052d` (`test(security): add HTTPS redirect coverage and test settings`)
 
-- Django check: passed, 0 issues
-- Migration check: passed, no model changes detected
-- Full suite: 296 tests, 296 passed, 0 failed, 0 errors, 0 skipped
+Run the full suite with the dedicated test settings. These settings disable HTTPS redirection only for Django's test client; production settings remain unchanged:
 
-The suite uses mocked Ollama/Qdrant failure and OCR/indexing exceptions in tests that intentionally exercise fallback and failure states. Live external integration probes are listed separately below.
+```bash
+docker compose exec -T web python manage.py test --settings=config.test_settings --keepdb --verbosity 1
+```
+
+Latest local Docker/PostgreSQL result:
+
+- Tests discovered: 305
+- Passed: 303
+- Skipped: 2 (explicitly skipped tests)
+- Failures: 0
+- Errors: 0
+- Duration: approximately 110 seconds
+
+Additional checks previously completed:
+
+- Django system check: passed, 0 issues
+- Migration consistency check: passed, no model changes detected
+- HTTPS redirect security tests: 2 passed
+- Live OCR worker/Qdrant integration test: 1 passed
+
+The test suite includes mocked Ollama/Qdrant failure and OCR/indexing exceptions for fallback and failure-state coverage. Live integration checks are listed separately below. Test totals are local verification results; consult the GitHub Actions run for the CI result on the pushed commit.
 
 ## External integration verification
 
@@ -198,4 +217,5 @@ On the current Docker environment:
 - Ollama was reachable and `bge-m3:latest` embedding plus `qwen3:4b` chat requests returned HTTP 200.
 - Tesseract 5.5.0 recognized text from the existing OCR image.
 - Live PDF text extraction returned 1963 characters from `downloaded_resource.pdf`.
-- GitHub Actions was not executed in GitHub; live workflow status remains unverified.
+- GitHub Actions workflow `.github/workflows/backend-ci.yml` is active for `sprint-2/backend-foundation`.
+- The repository owner confirmed that the workflow run for the latest pushed Sprint 2 change completed with a green/success status. The run is separate from the local Docker test result.

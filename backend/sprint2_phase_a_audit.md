@@ -1,8 +1,17 @@
 # Sprint 2 Backend Final Traceability Audit
 
 Repository branch: `sprint-2/backend-foundation`
-HEAD: `90bb679`
-Baseline and final actual verification: Docker Compose PostgreSQL test database
+HEAD: `cc0052d`
+Baseline: `origin/main` initial commit; final branch verification: `sprint-2/backend-foundation` at `cc0052d`. Local acceptance suite: Docker Compose PostgreSQL test database.
+
+## Latest verification snapshot
+
+- Verified branch HEAD: `cc0052d` (`test(security): add HTTPS redirect coverage and test settings`).
+- Full local suite with `--settings=config.test_settings --keepdb`: 305 discovered, 303 passed, 2 skipped, 0 failures, 0 errors.
+- GitHub Actions for the latest pushed Sprint 2 change: owner-confirmed green/success run.
+- HTTPS redirect tests: 2 passed; production `SECURE_SSL_REDIRECT=True` remains enabled.
+- Live OCR worker/Qdrant integration test: 1 passed with a dedicated temporary collection.
+- This report distinguishes automated test evidence from deployment/operational checks that have not been executed.
 
 ## A. Mandatory Sprint 2 backend requirements
 
@@ -22,7 +31,7 @@ Baseline and final actual verification: Docker Compose PostgreSQL test database
 | S2-10 | Separate metadata, preview, read, download, and manage operations | `AccessGrant.Operation`, permission service | resource and file endpoints | `access_control/tests.py` and `test_api.py` operation/grant tests | Docker suite | COMPLETE | Operation matrix is spread across tests; full five-operation matrix could be consolidated |
 | S2-11 | Direct and group grants, collection grants, validity windows | `access_control/models.py`, `services/permissions.py` | grant/group admin APIs | direct, group, collection, expiry, and inactive-group tests | Docker suite | COMPLETE | Exact future-boundary tests can be expanded |
 | S2-12 | Inactive users and inactive groups deny access | permission service and grant membership filter | protected resource/file/search APIs | `test_inactive_group_grant_is_denied`, `test_inactive_user_cannot_access_resource` | Docker suite | COMPLETE | None |
-| S2-13 | Librarian outside scope denied; explicitly granted/owned allowed | permission service and resource permissions | lifecycle/detail/update | owned draft and `MANAGE_RESOURCE` visibility tests | Docker suite | PARTIAL | No single explicit librarian-scope denial matrix |
+| S2-13 | Librarian outside scope denied; explicitly granted/owned allowed | permission service and resource permissions | lifecycle/detail/update | `test_librarian_cannot_access_another_librarians_draft`, valid-grant access, expired-grant denial, and public-resource management denial | Docker suite; explicit denial matrix added in `c25e5ff` | COMPLETE | None for the tested scope matrix |
 | S2-14 | Super Admin active behavior and inactive denial | `User.is_super_admin()`, permission checks | admin and resource APIs | `test_super_admin_can_access_resource`, `test_super_admin_cannot_access_with_inactive_account` | Docker suite | COMPLETE | None |
 | S2-15 | Subscription active/future/expired/cancelled/inactive-plan behavior | subscription models/services/views | my/admin subscription APIs | lifecycle tests in `subscriptions/tests.py` | Docker suite | COMPLETE | Concurrent renewal integration test remains absent |
 | S2-16 | Exact expiration boundary denies access | `can_access_resource`, subscription `is_valid` | detail/search/download | `test_due_active_subscription_expires_at_boundary_and_is_audited`, expired tests | Docker suite | COMPLETE | Microsecond-level concurrent boundary test is not present |
@@ -37,7 +46,7 @@ Baseline and final actual verification: Docker Compose PostgreSQL test database
 | S2-25 | Invalid year/page/filter responses and empty results | search Paginator and filter parsing | search | invalid and empty-result tests are present in resource suite | Docker suite | COMPLETE | Verify test names before final claim in future audit |
 | S2-26 | Search result visibility and count use permissions | `get_accessible_resources()`, `can_access_resource()` | search | permission-aware OCR/text and visibility tests | Docker suite | COMPLETE | None |
 | S2-27 | OCR text never exposed without READ | search and retrieval permission checks | search/AI search/download | `test_ocr_text_is_not_exposed_without_read_permission` | Docker suite | COMPLETE | Real external vector service not used |
-| S2-28 | Archived/revoked resources disappear subsequent search | search starts from accessible resources | search/detail/download | archived and grant tests separately | Docker suite | PARTIAL | No one test sequence revokes grant then immediately repeats search/download |
+| S2-28 | Archived/revoked resources disappear subsequent search | search starts from accessible resources | search/detail/download | `test_grant_revocation_immediately_blocks_search_and_download` revokes READ and DOWNLOAD grants, then verifies search count becomes zero and download is denied | Docker suite; regression added in `4a9107c` | COMPLETE | None for the tested READ/DOWNLOAD revocation sequence |
 | S2-29 | Active file only is indexed/searchable | OCR index and search logic | OCR/search | active-file and EPUB text tests | Docker suite | COMPLETE | Replacement stale-text test could be consolidated |
 | S2-30 | OCR failure visible and retry-safe | OCR job status/error fields | OCR job APIs/worker | failure and retry tests | Docker suite | COMPLETE | Real worker/Qdrant retry not exercised |
 | S2-31 | EPUB archive traversal/link/size protection | EPUB extraction implementation | OCR extraction | path traversal, symlink, entry count, expansion, malformed archive tests | Docker PostgreSQL test suite | COMPLETE | Live worker integration remains separate |
@@ -92,4 +101,4 @@ Baseline and final actual verification: Docker Compose PostgreSQL test database
 - Live Qdrant integration: verified upsert, search and point deletion against the running Docker Qdrant service.
 - Live Tesseract integration: verified Tesseract 5.5.0 against `ocr_scan.png`.
 - Live PDF extraction: verified against `downloaded_resource.pdf` with 1963 extracted characters.
-- Live GitHub Actions: NOT VERIFIED; no GitHub workflow run was observed.
+- GitHub Actions: the repository owner confirmed a green/success run for the latest pushed Sprint 2 change; the workflow is active on `sprint-2/backend-foundation`.
