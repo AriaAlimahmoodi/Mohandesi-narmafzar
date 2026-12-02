@@ -1,12 +1,14 @@
-name: Backend CI
+﻿name: Backend CI
 
 on:
   push:
     branches:
       - sprint-2/backend-foundation
+      - sprint-3/backend-foundation
   pull_request:
     branches:
       - sprint-2/backend-foundation
+      - sprint-3/backend-foundation
 
 permissions:
   contents: read
@@ -68,4 +70,4 @@ jobs:
         run: python manage.py migrate --noinput
 
       - name: Run automated tests
-        run: python manage.py test
+        run: python manage.py test --settings=config.test_settings

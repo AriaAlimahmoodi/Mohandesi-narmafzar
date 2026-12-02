@@ -37,8 +37,11 @@ Main resource endpoints:
 - `POST /api/v1/resources/{id}/publish/`
 - `POST /api/v1/resources/{id}/archive/`
 - `GET /api/v1/resources/{id}/files/{file_id}/download/`
+- `GET /api/v1/resources/{id}/files/{file_id}/read/`
 - `GET /api/v1/resources/search/`
 - `POST /api/v1/resources/bulk/`
+
+Online reading requires the independent `READ` permission; it does not grant `DOWNLOAD` access, and download permission does not grant reading access. The read endpoint serves PDF/EPUB files inline and supports single-byte-range requests (`206 Partial Content`). Unsatisfiable ranges return `416`; multiple ranges currently fall back to a full `200` response.
 
 Publish/archive requests include `expected_updated_at` in the request body. Bulk registration accepts multipart form data with an `items` JSON array. Each item names its uploaded file using `file_key`; the response reports success or a validation failure per item. Registration uses the regular serializer and file validation, including SHA-256 duplicate detection.
 
@@ -181,8 +184,8 @@ Do not use `docker compose down -v` unless intentionally deleting development da
 
 ## Last verified backend test run
 
-Verification branch: `sprint-2/backend-foundation`
-Verified commit: `cc0052d` (`test(security): add HTTPS redirect coverage and test settings`)
+Verification branch: `sprint-3/backend-foundation`
+Verified commits: b833f62 and 6713284 contain the online-reading implementation and permission tests. The final file-handle cleanup adjustment, CI updates, and Sprint 3 documentation remain in the local working tree.
 
 Run the full suite with the dedicated test settings. These settings disable HTTPS redirection only for Django's test client; production settings remain unchanged:
 
@@ -192,12 +195,12 @@ docker compose exec -T web python manage.py test --settings=config.test_settings
 
 Latest local Docker/PostgreSQL result:
 
-- Tests discovered: 305
-- Passed: 303
-- Skipped: 2 (explicitly skipped tests)
+- Tests discovered: 313
+- Passed: 311
+- Skipped: 2
 - Failures: 0
 - Errors: 0
-- Duration: approximately 110 seconds
+- Duration: 113.572 seconds
 
 Additional checks previously completed:
 
@@ -217,5 +220,5 @@ On the current Docker environment:
 - Ollama was reachable and `bge-m3:latest` embedding plus `qwen3:4b` chat requests returned HTTP 200.
 - Tesseract 5.5.0 recognized text from the existing OCR image.
 - Live PDF text extraction returned 1963 characters from `downloaded_resource.pdf`.
-- GitHub Actions workflow `.github/workflows/backend-ci.yml` is active for `sprint-2/backend-foundation`.
+- GitHub Actions workflow `.github/workflows/backend-ci.yml` is configured for `sprint-2/backend-foundation` and `sprint-3/backend-foundation`.
 - The repository owner confirmed that the workflow run for the latest pushed Sprint 2 change completed with a green/success status. The run is separate from the local Docker test result.
