@@ -11,3 +11,7 @@ staticfiles/
 # Downloaded test files
 /authorized_download.pdf
 /downloaded_resource.pdf
+
+# Local development TLS certificates
+/nginx/certs/*.key
+/nginx/certs/*.crt

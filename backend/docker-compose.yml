@@ -1,4 +1,4 @@
-﻿services:
+services:
   db:
     image: postgres:19
     restart: unless-stopped
@@ -39,13 +39,13 @@
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
-    command: python manage.py runserver 0.0.0.0:8000
+
     environment:
       DJANGO_ENV: ${DJANGO_ENV:-development}
       DJANGO_DEBUG: ${DJANGO_DEBUG:-False}
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY must be set}
-      DJANGO_ALLOWED_HOSTS: 127.0.0.1,localhost
-      DJANGO_SECURE_SSL_REDIRECT: ${DJANGO_SECURE_SSL_REDIRECT:-False}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-127.0.0.1,localhost}
+      DJANGO_SECURE_SSL_REDIRECT: ${DJANGO_SECURE_SSL_REDIRECT:-True}
       DJANGO_SECURE_HSTS_SECONDS: ${DJANGO_SECURE_HSTS_SECONDS:-0}
       DRF_LOGIN_THROTTLE_RATE: ${DRF_LOGIN_THROTTLE_RATE:-10/minute}
       DRF_REGISTRATION_THROTTLE_RATE: ${DRF_REGISTRATION_THROTTLE_RATE:-20/hour}
@@ -59,8 +59,8 @@
       OLLAMA_EMBEDDING_MODEL: ${OLLAMA_EMBEDDING_MODEL:-bge-m3}
       QDRANT_URL: http://qdrant:6333
       CACHE_URL: redis://redis:6379/1
-    ports:
-      - "8000:8000"
+    expose:
+      - "8000"
     volumes:
       - .:/app
     depends_on:
@@ -69,6 +69,17 @@
       redis:
         condition: service_healthy
 
+  nginx:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      - web
   worker:
     build:
       context: .
