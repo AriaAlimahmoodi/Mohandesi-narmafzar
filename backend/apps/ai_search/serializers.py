@@ -26,13 +26,13 @@ class AISearchCitationSerializer(serializers.ModelSerializer):
     resource_file_id = serializers.SerializerMethodField()
     chunk_id = serializers.SerializerMethodField()
 
-    def get_resource_id(self, obj):
+    def get_resource_id(self, obj) -> int | None:
         return obj.resource_id
 
-    def get_resource_file_id(self, obj):
+    def get_resource_file_id(self, obj) -> int | None:
         return obj.resource_file_id
 
-    def get_chunk_id(self, obj):
+    def get_chunk_id(self, obj) -> int | None:
         return obj.chunk_id
 
     class Meta:
@@ -54,7 +54,7 @@ class AISearchCitationSerializer(serializers.ModelSerializer):
 class AISearchHistoryListSerializer(serializers.ModelSerializer):
     results_count = serializers.SerializerMethodField()
 
-    def get_results_count(self, obj):
+    def get_results_count(self, obj) -> int:
         return obj.citations.count()
 
     class Meta:

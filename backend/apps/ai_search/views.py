@@ -4,11 +4,12 @@ from django.db import transaction
 from django.db.models import Prefetch
 from django.http import QueryDict
 
-from rest_framework import status
+from rest_framework import serializers, status
 from rest_framework.generics import ListAPIView, RetrieveAPIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from drf_spectacular.utils import extend_schema, inline_serializer
 
 from apps.ai_search.models import (
     AISearchQuery,
@@ -234,6 +235,50 @@ class AISearchView(APIView):
 
         return citation_data
 
+    @extend_schema(
+        request=AISearchRequestSerializer,
+        responses={
+            200: inline_serializer(
+                name="AISearchResponse",
+                fields={
+                    "search_id": serializers.IntegerField(),
+                    "query": serializers.CharField(),
+                    "answer": serializers.CharField(),
+                    "citations": serializers.ListField(
+                        child=inline_serializer(
+                            name="AISearchCitationResponse",
+                            fields={
+                                "resource_id": serializers.IntegerField(),
+                                "resource_title": serializers.CharField(),
+                                "resource_file_id": serializers.IntegerField(
+                                    allow_null=True
+                                ),
+                                "page_number": serializers.IntegerField(
+                                    allow_null=True
+                                ),
+                                "chunk_id": serializers.IntegerField(
+                                    allow_null=True
+                                ),
+                                "relevance_score": serializers.FloatField(
+                                    allow_null=True
+                                ),
+                                "excerpt": serializers.CharField(),
+                            },
+                        )
+                    ),
+                    "results_count": serializers.IntegerField(),
+                    "search_mode": serializers.CharField(),
+                    "fallback_used": serializers.BooleanField(),
+                    "notice": serializers.CharField(allow_null=True),
+                    "think": serializers.BooleanField(),
+                },
+            ),
+            503: inline_serializer(
+                name="AISearchUnavailableResponse",
+                fields={"detail": serializers.CharField()},
+            ),
+        },
+    )
     def post(self, request):
         serializer = AISearchRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
