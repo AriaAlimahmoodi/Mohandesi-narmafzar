@@ -1,6 +1,6 @@
-from unittest.mock import patch
+﻿from unittest.mock import patch
 from django.core.cache import cache
-from django.test import override_settings
+from django.test import SimpleTestCase, override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -189,3 +189,26 @@ class IdentityThrottlingTests(APITestCase):
                 format="json",
             )
         self.assertEqual(last_registration.status_code, 429)
+
+
+
+@override_settings(
+    SECURE_SSL_REDIRECT=True,
+    SECURE_PROXY_SSL_HEADER=("HTTP_X_FORWARDED_PROTO", "https"),
+    ALLOWED_HOSTS=["localhost"],
+)
+class HTTPSRedirectSecurityTests(SimpleTestCase):
+    def test_http_request_redirects_to_https(self):
+        response = self.client.get("/", HTTP_HOST="localhost")
+
+        self.assertEqual(response.status_code, 301)
+        self.assertEqual(response["Location"], "https://localhost/")
+
+    def test_forwarded_https_request_does_not_redirect(self):
+        response = self.client.get(
+            "/",
+            HTTP_HOST="localhost",
+            HTTP_X_FORWARDED_PROTO="https",
+        )
+
+        self.assertNotEqual(response.status_code, 301)
