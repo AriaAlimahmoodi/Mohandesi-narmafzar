@@ -205,6 +205,48 @@ class ResourceAccessTests(TestCase):
         self.assertEqual(activity.resource, self.resource)
         self.assertEqual(activity.user, self.user)
 
+    def test_read_permission_does_not_allow_download(self):
+        AccessGrant.objects.create(
+            user=self.user,
+            resource=self.resource,
+            operation=AccessGrant.Operation.READ,
+            created_by=self.admin,
+        )
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.get(
+            f"/api/v1/resources/{self.resource.id}/files/{self.resource_file.id}/download/"
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            ResourceActivity.objects.filter(
+                event_type=ResourceActivity.EventType.DOWNLOAD
+            ).count(),
+            0,
+        )
+
+    def test_download_permission_does_not_allow_read(self):
+        AccessGrant.objects.create(
+            user=self.user,
+            resource=self.resource,
+            operation=AccessGrant.Operation.DOWNLOAD,
+            created_by=self.admin,
+        )
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.get(
+            f"/api/v1/resources/{self.resource.id}/files/{self.resource_file.id}/read/"
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            ResourceActivity.objects.filter(
+                event_type=ResourceActivity.EventType.READ
+            ).count(),
+            0,
+        )
+
     def test_resource_update_with_current_version_succeeds(self):
         self.client.force_authenticate(user=self.admin)
         expected_version = self.resource.updated_at.isoformat()
