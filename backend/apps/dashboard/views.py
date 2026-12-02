@@ -3,6 +3,8 @@
 from django.db.models import Count, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_date
+from drf_spectacular.utils import extend_schema, inline_serializer, OpenApiParameter, OpenApiTypes
+from rest_framework import serializers
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -15,6 +17,45 @@ from apps.subscriptions.models import UserSubscription
 class DashboardOverviewView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(
+        responses={
+            200: inline_serializer(
+                name="DashboardOverviewResponse",
+                fields={
+                    "users": inline_serializer(
+                        name="DashboardUsers",
+                        fields={
+                            "total": serializers.IntegerField(),
+                            "active": serializers.IntegerField(),
+                            "inactive": serializers.IntegerField(),
+                            "by_role": serializers.DictField(
+                                child=serializers.IntegerField()
+                            ),
+                        },
+                    ),
+                    "resources": inline_serializer(
+                        name="DashboardResources",
+                        fields={
+                            "total": serializers.IntegerField(),
+                            "by_status": serializers.DictField(
+                                child=serializers.IntegerField()
+                            ),
+                        },
+                    ),
+                    "subscriptions": inline_serializer(
+                        name="DashboardSubscriptions",
+                        fields={
+                            "total": serializers.IntegerField(),
+                            "valid": serializers.IntegerField(),
+                            "by_status": serializers.DictField(
+                                child=serializers.IntegerField()
+                            ),
+                        },
+                    ),
+                },
+            ),
+        },
+    )
     def get(self, request):
         now = timezone.now()
 
@@ -64,6 +105,59 @@ class DashboardOverviewView(APIView):
 class ResourceActivityReportView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="from",
+                type=OpenApiTypes.DATE,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Report start date in YYYY-MM-DD format.",
+            ),
+            OpenApiParameter(
+                name="to",
+                type=OpenApiTypes.DATE,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Report end date in YYYY-MM-DD format.",
+            ),
+        ],
+        responses={
+            200: inline_serializer(
+                name="ResourceActivityReportResponse",
+                fields={
+                    "period": inline_serializer(
+                        name="ResourceActivityReportPeriod",
+                        fields={
+                            "from": serializers.DateField(allow_null=True),
+                            "to": serializers.DateField(allow_null=True),
+                        },
+                    ),
+                    "totals": inline_serializer(
+                        name="ResourceActivityReportTotals",
+                        fields={
+                            "views": serializers.IntegerField(),
+                            "downloads": serializers.IntegerField(),
+                        },
+                    ),
+                    "popular_resources": inline_serializer(
+                        name="PopularResourceActivity",
+                        fields={
+                            "resource_id": serializers.IntegerField(),
+                            "resource_title": serializers.CharField(),
+                            "views": serializers.IntegerField(),
+                            "downloads": serializers.IntegerField(),
+                        },
+                        many=True,
+                    ),
+                },
+            ),
+            400: inline_serializer(
+                name="ResourceActivityReportError",
+                fields={"detail": serializers.CharField()},
+            ),
+        },
+    )
     def get(self, request):
         from_value = request.query_params.get("from")
         to_value = request.query_params.get("to")
