@@ -347,6 +347,69 @@ class ResourceFileDownloadView(APIView):
         return response
 
 
+class ResourceFileReadView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    @extend_schema(
+        responses={
+            200: OpenApiTypes.BINARY,
+        },
+        description="Read an accessible resource file inline.",
+    )
+    def get(self, request, resource_id, file_id):
+        resource = Resource.objects.filter(pk=resource_id).first()
+
+        if resource is None:
+            raise Http404
+
+        if not can_access_resource(
+            request.user,
+            resource,
+            AccessGrant.Operation.READ,
+        ):
+            raise Http404
+
+        resource_file = ResourceFile.objects.filter(
+            pk=file_id,
+            resource=resource,
+            is_active=True,
+        ).first()
+
+        if resource_file is None:
+            raise Http404
+
+        try:
+            file_handle = resource_file.file.open("rb")
+        except (OSError, ValueError):
+            raise Http404
+
+        filename = Path(resource_file.file.name).name
+
+        content_types = {
+            ResourceFile.FileType.PDF: "application/pdf",
+            ResourceFile.FileType.EPUB: "application/epub+zip",
+        }
+
+        response = FileResponse(
+            file_handle,
+            as_attachment=False,
+            filename=filename,
+            content_type=content_types.get(
+                resource_file.file_type,
+                "application/octet-stream",
+            ),
+        )
+
+        ResourceActivity.objects.create(
+            resource=resource,
+            resource_title=resource.title,
+            event_type=ResourceActivity.EventType.READ,
+            user=request.user if request.user.is_authenticated else None,
+        )
+
+        return response
+
+
 class TaxonomyAuditMixin:
     @staticmethod
     def _audit_snapshot(instance):

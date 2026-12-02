@@ -210,6 +210,7 @@ class ResourceActivity(models.Model):
     class EventType(models.TextChoices):
         VIEW = "VIEW", "View"
         DOWNLOAD = "DOWNLOAD", "Download"
+        READ = "READ", "Read"
 
     resource = models.ForeignKey(
         Resource,

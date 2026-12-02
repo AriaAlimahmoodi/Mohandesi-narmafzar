@@ -14,6 +14,7 @@ from .views import (
     ResourceArchiveView,
     BulkResourceRegistrationView,
     ResourceFileDownloadView,
+    ResourceFileReadView,
     ResourceSearchView,
 )
 
@@ -35,5 +36,10 @@ urlpatterns = [
         "resources/<int:resource_id>/files/<int:file_id>/download/",
         ResourceFileDownloadView.as_view(),
         name="resource-file-download",
+    ),
+    path(
+        "resources/<int:resource_id>/files/<int:file_id>/read/",
+        ResourceFileReadView.as_view(),
+        name="resource-file-read",
     ),
 ]

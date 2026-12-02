@@ -141,6 +141,12 @@ class ResourceActivityReportAPITests(TestCase):
             user=self.user,
         )
         ResourceActivity.objects.create(
+            resource=self.resource,
+            resource_title=self.resource.title,
+            event_type=ResourceActivity.EventType.READ,
+            user=self.user,
+        )
+        ResourceActivity.objects.create(
             resource=self.second_resource,
             resource_title=self.second_resource.title,
             event_type=ResourceActivity.EventType.VIEW,
@@ -153,10 +159,15 @@ class ResourceActivityReportAPITests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["totals"]["views"], 2)
         self.assertEqual(response.data["totals"]["downloads"], 1)
+        self.assertEqual(response.data["totals"]["reads"], 1)
         self.assertEqual(len(response.data["popular_resources"]), 2)
         self.assertEqual(
             response.data["popular_resources"][0]["resource_title"],
             self.resource.title,
+        )
+        self.assertEqual(
+            response.data["popular_resources"][0]["reads"],
+            1,
         )
         self.assertNotIn("user", response.data)
         self.assertNotIn("user", response.data["popular_resources"][0])

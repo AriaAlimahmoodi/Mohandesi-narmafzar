@@ -138,6 +138,7 @@ class ResourceActivityReportView(APIView):
                         fields={
                             "views": serializers.IntegerField(),
                             "downloads": serializers.IntegerField(),
+                            "reads": serializers.IntegerField(),
                         },
                     ),
                     "popular_resources": inline_serializer(
@@ -147,6 +148,7 @@ class ResourceActivityReportView(APIView):
                             "resource_title": serializers.CharField(),
                             "views": serializers.IntegerField(),
                             "downloads": serializers.IntegerField(),
+                            "reads": serializers.IntegerField(),
                         },
                         many=True,
                     ),
@@ -210,6 +212,10 @@ class ResourceActivityReportView(APIView):
             event_type=ResourceActivity.EventType.DOWNLOAD
         ).count()
 
+        reads = activities.filter(
+            event_type=ResourceActivity.EventType.READ
+        ).count()
+
         popular_resources = (
             activities
             .values("resource_id", "resource_title")
@@ -221,6 +227,10 @@ class ResourceActivityReportView(APIView):
                 downloads=Count(
                     "id",
                     filter=Q(event_type=ResourceActivity.EventType.DOWNLOAD),
+                ),
+                reads=Count(
+                    "id",
+                    filter=Q(event_type=ResourceActivity.EventType.READ),
                 ),
             )
             .order_by("-downloads", "-views", "resource_title")[:10]
@@ -234,6 +244,7 @@ class ResourceActivityReportView(APIView):
             "totals": {
                 "views": views,
                 "downloads": downloads,
+                "reads": reads,
             },
             "popular_resources": list(popular_resources),
         })

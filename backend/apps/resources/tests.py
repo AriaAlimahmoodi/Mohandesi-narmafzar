@@ -166,6 +166,45 @@ class ResourceAccessTests(TestCase):
         self.assertEqual(activity.user, self.user)
 
 
+    def test_user_without_read_permission_gets_404(self):
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.get(
+            f"/api/v1/resources/{self.resource.id}/files/{self.resource_file.id}/read/"
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            ResourceActivity.objects.filter(
+                event_type=ResourceActivity.EventType.READ
+            ).count(),
+            0,
+        )
+
+    def test_user_with_read_grant_can_read_inline(self):
+        AccessGrant.objects.create(
+            user=self.user,
+            resource=self.resource,
+            operation=AccessGrant.Operation.READ,
+            created_by=self.admin,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.get(
+            f"/api/v1/resources/{self.resource.id}/files/{self.resource_file.id}/read/"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("inline", response["Content-Disposition"])
+        self.assertEqual(response["Content-Type"], "application/pdf")
+
+        activity = ResourceActivity.objects.get(
+            event_type=ResourceActivity.EventType.READ
+        )
+        self.assertEqual(activity.resource, self.resource)
+        self.assertEqual(activity.user, self.user)
+
     def test_resource_update_with_current_version_succeeds(self):
         self.client.force_authenticate(user=self.admin)
         expected_version = self.resource.updated_at.isoformat()
