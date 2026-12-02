@@ -4,9 +4,9 @@ from pathlib import Path
 
 from django.db import transaction
 from django.http import FileResponse, Http404
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import extend_schema, inline_serializer, OpenApiParameter
 from drf_spectacular.types import OpenApiTypes
-from rest_framework import generics, permissions, status
+from rest_framework import generics, permissions, serializers, status
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -160,6 +160,33 @@ class ResourceArchiveView(ResourceLifecycleView):
 class BulkResourceRegistrationView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @extend_schema(
+        request=inline_serializer(
+            name="BulkResourceRegistrationRequest",
+            fields={
+                "items": serializers.ListField(
+                    child=serializers.DictField()
+                ),
+            },
+        ),
+        responses=inline_serializer(
+            name="BulkResourceRegistrationResponse",
+            fields={
+                "results": serializers.ListField(
+                    child=inline_serializer(
+                        name="BulkResourceRegistrationResult",
+                        fields={
+                            "index": serializers.IntegerField(),
+                            "success": serializers.BooleanField(),
+                            "error": serializers.JSONField(required=False),
+                            "resource_id": serializers.IntegerField(required=False),
+                        },
+                    )
+                ),
+            },
+        ),
+        description="Register multiple resources and return an individual result for each item.",
+    )
     def post(self, request):
         if not request.user.is_active or not request.user.is_librarian():
             self.permission_denied(request)
@@ -465,6 +492,60 @@ class CategoryDetailView(TaxonomyAuditMixin, generics.RetrieveUpdateDestroyAPIVi
 class ResourceSearchView(APIView):
     permission_classes = [permissions.AllowAny]
 
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("q", OpenApiTypes.STR, description="Search query"),
+            OpenApiParameter("page", OpenApiTypes.INT, description="Page number"),
+            OpenApiParameter("page_size", OpenApiTypes.INT, description="Results per page"),
+            OpenApiParameter("status", OpenApiTypes.STR),
+            OpenApiParameter("ocr_status", OpenApiTypes.STR),
+            OpenApiParameter("indexing_status", OpenApiTypes.STR),
+            OpenApiParameter("access_status", OpenApiTypes.STR),
+            OpenApiParameter("sort", OpenApiTypes.STR),
+        ],
+        responses={
+            200: inline_serializer(
+                name="ResourceSearchResponse",
+                fields={
+                    "query": serializers.CharField(),
+                    "count": serializers.IntegerField(),
+                    "page": serializers.IntegerField(),
+                    "page_size": serializers.IntegerField(),
+                    "total_pages": serializers.IntegerField(),
+                    "results": serializers.ListField(
+                        child=inline_serializer(
+                            name="ResourceSearchResult",
+                            fields={
+                                "id": serializers.IntegerField(),
+                                "title": serializers.CharField(),
+                                "authors": serializers.ListField(
+                                    child=serializers.CharField()
+                                ),
+                                "publisher": serializers.CharField(allow_null=True),
+                                "publication_year": serializers.IntegerField(allow_null=True),
+                                "publication_year_calendar": serializers.CharField(allow_null=True),
+                                "language": serializers.CharField(allow_null=True),
+                                "category": serializers.JSONField(allow_null=True),
+                                "format": serializers.CharField(allow_null=True),
+                                "access_status": serializers.CharField(),
+                                "permissions": serializers.JSONField(),
+                                "snippet": serializers.CharField(),
+                                "resource_file_id": serializers.IntegerField(allow_null=True),
+                            },
+                        )
+                    ),
+                    "suggestions": serializers.ListField(
+                        child=serializers.CharField()
+                    ),
+                    "spelling_suggestions": serializers.ListField(
+                        child=serializers.JSONField()
+                    ),
+                },
+            ),
+            400: OpenApiTypes.OBJECT,
+        },
+        description="Search accessible resources using metadata and readable OCR text.",
+    )
     def get(self, request):
         data = search_resources(user=request.user, params=request.query_params)
         return Response(data)

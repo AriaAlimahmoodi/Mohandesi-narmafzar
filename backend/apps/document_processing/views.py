@@ -87,6 +87,7 @@ class OCRJobDetailView(generics.RetrieveAPIView):
 
 
 class OCRJobRetryView(generics.GenericAPIView):
+    serializer_class = OCRJobSerializer
     permission_classes = [IsAuthenticated, IsLibrarian]
     queryset = OCRJob.objects.select_related(
         "resource_file",
