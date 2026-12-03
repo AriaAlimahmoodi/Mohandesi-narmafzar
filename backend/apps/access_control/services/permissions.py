@@ -1,4 +1,4 @@
-﻿from django.db.models import Q
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.access_control.models import AccessGrant, AccessGroupMembership
@@ -83,10 +83,25 @@ def can_access_resource(user, resource, operation):
             return True
         return _has_valid_grant(user, resource, operation, now)
 
-    if resource.status != Resource.Status.PUBLISHED:
+    if resource.status == Resource.Status.DRAFT:
         if operation != AccessGrant.Operation.PREVIEW:
             return False
-        return _has_valid_grant(user, resource, operation, now)
+
+        if authenticated and getattr(user, "is_librarian", lambda: False)():
+            if resource.created_by_id == user.pk:
+                return True
+
+            return _has_valid_grant(
+                user,
+                resource,
+                AccessGrant.Operation.MANAGE_RESOURCE,
+                now,
+            )
+
+        return False
+
+    if resource.status != Resource.Status.PUBLISHED:
+        return False
 
     policy = _effective_access_policy(resource)
 

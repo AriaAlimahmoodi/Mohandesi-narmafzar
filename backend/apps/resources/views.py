@@ -336,6 +336,8 @@ class ResourceFileDownloadView(APIView):
                 "application/octet-stream",
             ),
         )
+        response["Cache-Control"] = "private, no-store"
+        response["X-Content-Type-Options"] = "nosniff"
 
         ResourceActivity.objects.create(
             resource=resource,
@@ -413,6 +415,8 @@ class ResourceFileReadView(APIView):
                 response = StreamingHttpResponse(status=416)
                 response["Content-Range"] = f"bytes */{file_size}"
                 response["Accept-Ranges"] = "bytes"
+                response["Cache-Control"] = "private, no-store"
+                response["X-Content-Type-Options"] = "nosniff"
                 return response
 
         if response_status == 200:
@@ -451,6 +455,8 @@ class ResourceFileReadView(APIView):
         response["Content-Disposition"] = "inline"
         response["Content-Length"] = str(content_length)
         response["Accept-Ranges"] = "bytes"
+        response["Cache-Control"] = "private, no-store"
+        response["X-Content-Type-Options"] = "nosniff"
 
         if response_status == 206:
             response["Content-Range"] = (

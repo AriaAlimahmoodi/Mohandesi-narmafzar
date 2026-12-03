@@ -120,6 +120,8 @@ class ResourceAccessTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("attachment", response["Content-Disposition"])
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertEqual(response["X-Content-Type-Options"], "nosniff")
         activity = ResourceActivity.objects.get(
             event_type=ResourceActivity.EventType.DOWNLOAD
         )
@@ -199,6 +201,8 @@ class ResourceAccessTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("inline", response["Content-Disposition"])
         self.assertEqual(response["Content-Type"], "application/pdf")
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertEqual(response["X-Content-Type-Options"], "nosniff")
 
         activity = ResourceActivity.objects.get(
             event_type=ResourceActivity.EventType.READ

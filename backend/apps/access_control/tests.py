@@ -255,6 +255,95 @@ class ResourceAccessTests(TestCase):
             )
         )
 
+    def test_preview_grant_cannot_expose_draft_or_archived_resource(self):
+        AccessGrant.objects.create(
+            user=self.user,
+            resource=self.resource,
+            operation=AccessGrant.Operation.PREVIEW,
+            created_by=self.admin,
+        )
+
+        for resource_status in (
+            Resource.Status.DRAFT,
+            Resource.Status.ARCHIVED,
+        ):
+            with self.subTest(status=resource_status):
+                self.resource.status = resource_status
+                self.resource.save(update_fields=["status"])
+                self.assertFalse(
+                    can_access_resource(
+                        self.user,
+                        self.resource,
+                        AccessGrant.Operation.PREVIEW,
+                    )
+                )
+
+    def test_librarian_can_preview_own_draft_resource(self):
+        librarian = User.objects.create_user(
+            username="librarian_owner",
+            password="test12345",
+            role=User.Role.LIBRARIAN,
+        )
+        self.resource.status = Resource.Status.DRAFT
+        self.resource.created_by = librarian
+        self.resource.save(update_fields=["status", "created_by"])
+
+        self.assertTrue(
+            can_access_resource(
+                librarian,
+                self.resource,
+                AccessGrant.Operation.PREVIEW,
+            )
+        )
+
+    def test_librarian_can_preview_draft_with_manage_grant(self):
+        librarian = User.objects.create_user(
+            username="librarian_granted",
+            password="test12345",
+            role=User.Role.LIBRARIAN,
+        )
+        self.resource.status = Resource.Status.DRAFT
+        self.resource.save(update_fields=["status"])
+
+        AccessGrant.objects.create(
+            user=librarian,
+            resource=self.resource,
+            operation=AccessGrant.Operation.MANAGE_RESOURCE,
+            created_by=self.admin,
+        )
+
+        self.assertTrue(
+            can_access_resource(
+                librarian,
+                self.resource,
+                AccessGrant.Operation.PREVIEW,
+            )
+        )
+
+    def test_librarian_without_management_right_cannot_preview_draft(self):
+        librarian = User.objects.create_user(
+            username="librarian_unassigned",
+            password="test12345",
+            role=User.Role.LIBRARIAN,
+        )
+        self.resource.status = Resource.Status.DRAFT
+        self.resource.save(update_fields=["status"])
+
+        AccessGrant.objects.create(
+            user=librarian,
+            resource=self.resource,
+            operation=AccessGrant.Operation.PREVIEW,
+            created_by=self.admin,
+        )
+
+        self.assertFalse(
+            can_access_resource(
+                librarian,
+                self.resource,
+                AccessGrant.Operation.PREVIEW,
+            )
+        )
+
     def test_revoked_direct_grant_takes_effect_immediately(self):
         grant = self.create_grant(user=self.user)
         self.assertTrue(
