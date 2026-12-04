@@ -18,6 +18,7 @@ class PaymentAPITests(TestCase):
 
     def setUp(self):
         self.client = APIClient()
+        self.client.defaults["HTTP_X_FORWARDED_PROTO"] = "https"
 
         self.user = User.objects.create_user(
             username="payment_user",
@@ -307,4 +308,28 @@ class PaymentAPITests(TestCase):
         )
 
         self.assertEqual(response.status_code, 404)
+        self.assertEqual(UserSubscription.objects.count(), 0)
+
+    def test_mock_payment_creation_is_disabled_when_gateway_is_disabled(self):
+        with self.settings(MOCK_PAYMENTS_ENABLED=False):
+            response = self.client.post(
+                "/api/v1/payments/",
+                {"plan_id": self.active_plan.id},
+                format="json",
+                HTTP_HOST="localhost",
+            )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(Payment.objects.count(), 0)
+
+    def test_mock_payment_completion_is_disabled_when_gateway_is_disabled(self):
+        payment_data = self.create_payment()
+        authority = payment_data["payment"]["authority"]
+
+        with self.settings(MOCK_PAYMENTS_ENABLED=False):
+            response = self.complete_payment(payment_data)
+
+        self.assertEqual(response.status_code, 403)
+        payment = Payment.objects.get(authority=authority)
+        self.assertEqual(payment.status, Payment.Status.PENDING)
         self.assertEqual(UserSubscription.objects.count(), 0)

@@ -7,6 +7,7 @@ on:
       - sprint-3/backend-foundation
   pull_request:
     branches:
+      - main
       - sprint-2/backend-foundation
       - sprint-3/backend-foundation
 

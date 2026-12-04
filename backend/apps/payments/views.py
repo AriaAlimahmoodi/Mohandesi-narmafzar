@@ -1,7 +1,9 @@
+from django.conf import settings
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from drf_spectacular.utils import extend_schema
 from rest_framework import generics, permissions, status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -17,6 +19,11 @@ from .serializers import (
 from .services import create_mock_token, complete_mock_payment
 
 
+def ensure_mock_payments_enabled():
+    if not settings.MOCK_PAYMENTS_ENABLED:
+        raise PermissionDenied("Mock payments are disabled.")
+
+
 class PaymentCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -27,6 +34,7 @@ class PaymentCreateView(APIView):
 
     @transaction.atomic
     def post(self, request):
+        ensure_mock_payments_enabled()
         serializer = PaymentCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -96,6 +104,7 @@ class MockPaymentCompleteView(APIView):
 
 
     def post(self, request, authority):
+        ensure_mock_payments_enabled()
         payment = get_object_or_404(
             Payment,
             authority=authority,

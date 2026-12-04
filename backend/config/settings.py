@@ -8,6 +8,10 @@ load_dotenv(BASE_DIR / ".env")
 
 ENVIRONMENT = os.getenv("DJANGO_ENV", "development").strip().lower()
 IS_PRODUCTION = ENVIRONMENT == "production"
+MOCK_PAYMENTS_ENABLED = (
+    not IS_PRODUCTION
+    and os.getenv("MOCK_PAYMENTS_ENABLED", "True").strip().lower() == "true"
+)
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY")
 if not SECRET_KEY:
     if IS_PRODUCTION:
