@@ -7,9 +7,9 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-library}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-library}
     ports:
-      - "${POSTGRES_PORT:-5433}:5432"
+    - "${POSTGRES_PORT:-5433}:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql
+    - postgres_data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-library} -d ${POSTGRES_DB:-digital_library}"]
       interval: 10s
@@ -20,14 +20,14 @@ services:
     image: qdrant/qdrant:latest
     restart: unless-stopped
     volumes:
-      - qdrant_data:/qdrant/storage
+    - qdrant_data:/qdrant/storage
 
   redis:
     image: redis:7-alpine
     restart: unless-stopped
     command: redis-server --appendonly yes
     volumes:
-      - redis_data:/data
+    - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -59,27 +59,35 @@ services:
       OLLAMA_EMBEDDING_MODEL: ${OLLAMA_EMBEDDING_MODEL:-bge-m3}
       QDRANT_URL: http://qdrant:6333
       CACHE_URL: redis://redis:6379/1
+      MINIO_STORAGE_ENABLED: 'true'
+      MINIO_ENDPOINT_URL: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set}
+      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-digital-library}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
     expose:
-      - "8000"
+    - "8000"
     volumes:
-      - .:/app
+    - .:/app
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
 
+      minio-init:
+        condition: service_completed_successfully
   nginx:
     image: nginx:1.28-alpine
     restart: unless-stopped
     ports:
-      - "80:80"
-      - "443:443"
+    - "80:80"
+    - "443:443"
     volumes:
-      - ./nginx/conf.d:/etc/nginx/conf.d:ro
-      - ./nginx/certs:/etc/nginx/certs:ro
+    - ./nginx/conf.d:/etc/nginx/conf.d:ro
+    - ./nginx/certs:/etc/nginx/certs:ro
     depends_on:
-      - web
+    - web
   worker:
     build:
       context: .
@@ -100,15 +108,65 @@ services:
       OLLAMA_CHAT_MODEL: ${OLLAMA_CHAT_MODEL:-qwen3:4b}
       OLLAMA_EMBEDDING_MODEL: ${OLLAMA_EMBEDDING_MODEL:-bge-m3}
       QDRANT_URL: http://qdrant:6333
+      MINIO_STORAGE_ENABLED: 'true'
+      MINIO_ENDPOINT_URL: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set}
+      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-digital-library}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
     volumes:
-      - .:/app
+    - .:/app
     depends_on:
       db:
         condition: service_healthy
       qdrant:
         condition: service_started
 
+      minio-init:
+        condition: service_completed_successfully
+  minio:
+    image: docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER must be set}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set}
+    ports:
+    - ${MINIO_API_PORT:-9000}:9000
+    - ${MINIO_CONSOLE_PORT:-9001}:9001
+    volumes:
+    - minio_data:/data
+  minio-init:
+    image: docker.io/pgsty/mc:RELEASE.2026-11-12T00-00-00Z
+    restart: no
+    depends_on:
+    - minio
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER must be set}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set}
+      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-digital-library}
+    entrypoint:
+    - /bin/sh
+    - -c
+    command:
+    - "until mc alias set local http://minio:9000 \"$$MINIO_ROOT_USER\" \"$$MINIO_ROOT_PASSWORD\"\
+      ; do\n  sleep 2\ndone\n\nmc mb --ignore-existing local/\"$$MINIO_BUCKET_NAME\"\
+      \n\ncat > /tmp/library-policy.json <<EOF\n{\n  \"Version\": \"2012-10-17\",\n\
+      \  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Action\":
+      [\"s3:GetBucketLocation\", \"s3:ListBucket\", \"s3:ListBucketMultipartUploads\"\
+      ],\n      \"Resource\": [\"arn:aws:s3:::$$MINIO_BUCKET_NAME\"]\n    },\n   \
+      \ {\n      \"Effect\": \"Allow\",\n      \"Action\": [\"s3:GetObject\", \"s3:PutObject\"\
+      , \"s3:DeleteObject\", \"s3:AbortMultipartUpload\", \"s3:ListMultipartUploadParts\"\
+      ],\n      \"Resource\": [\"arn:aws:s3:::$$MINIO_BUCKET_NAME/*\"]\n    }\n  ]\n\
+      }\nEOF\n\nmc admin policy create local library-app-policy /tmp/library-policy.json
+      || true\nmc admin user info local \"$$MINIO_ACCESS_KEY\" >/dev/null 2>&1 ||
+      mc admin user add local \"$$MINIO_ACCESS_KEY\" \"$$MINIO_SECRET_KEY\"\nmc admin
+      policy attach local library-app-policy --user \"$$MINIO_ACCESS_KEY\"\n\necho
+      \"MinIO bucket and application user are ready.\""
 volumes:
   postgres_data:
   qdrant_data:
   redis_data:
+  minio_data:

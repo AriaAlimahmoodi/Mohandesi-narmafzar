@@ -1,7 +1,9 @@
 
 import logging
+import shutil
 import posixpath
 import stat
+import tempfile
 import zipfile
 import uuid
 from django.db import transaction
@@ -290,14 +292,26 @@ def process_ocr_job(job, lease_token=None):
             raise OCRProcessingError("No file is attached to this resource.")
 
         if resource_file.file_type == ResourceFile.FileType.PDF:
-            extracted_text = extract_pdf_text(
-                resource_file.file.path,
-                language=current_job.language,
-            )
+            file_suffix = ".pdf"
         elif resource_file.file_type == ResourceFile.FileType.EPUB:
-            extracted_text = extract_epub_text(resource_file.file.path)
+            file_suffix = ".epub"
         else:
             raise OCRProcessingError("Unsupported resource file type.")
+
+        with tempfile.TemporaryDirectory(prefix="library-ocr-") as temp_dir:
+            temp_file_path = Path(temp_dir) / f"source{file_suffix}"
+
+            with resource_file.file.open("rb") as source_file:
+                with temp_file_path.open("wb") as destination_file:
+                    shutil.copyfileobj(source_file, destination_file)
+
+            if resource_file.file_type == ResourceFile.FileType.PDF:
+                extracted_text = extract_pdf_text(
+                    temp_file_path,
+                    language=current_job.language,
+                )
+            else:
+                extracted_text = extract_epub_text(temp_file_path)
 
         if not extracted_text.strip():
             raise OCRProcessingError(

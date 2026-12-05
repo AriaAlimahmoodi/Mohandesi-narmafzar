@@ -61,6 +61,8 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
 
+    "storages",
+
     "rest_framework",
     "drf_spectacular",
     "django_extensions",
@@ -100,6 +102,49 @@ USE_TZ = True
 STATIC_URL = "static/"
 MEDIA_URL = "media/"
 MEDIA_ROOT = BASE_DIR / "media"
+
+MINIO_STORAGE_ENABLED = os.getenv("MINIO_STORAGE_ENABLED", "False").strip().lower() == "true"
+
+STORAGES = {
+    "default": {
+        "BACKEND": (
+            "storages.backends.s3.S3Storage"
+            if MINIO_STORAGE_ENABLED
+            else "django.core.files.storage.FileSystemStorage"
+        ),
+    },
+    "staticfiles": {
+        "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+    },
+}
+
+if MINIO_STORAGE_ENABLED:
+    MINIO_REQUIRED_SETTINGS = (
+        "MINIO_ENDPOINT_URL",
+        "MINIO_ACCESS_KEY",
+        "MINIO_SECRET_KEY",
+        "MINIO_BUCKET_NAME",
+    )
+    missing_minio_settings = [
+        name for name in MINIO_REQUIRED_SETTINGS if not os.getenv(name)
+    ]
+    if missing_minio_settings:
+        raise ImproperlyConfigured(
+            "Missing MinIO settings: " + ", ".join(missing_minio_settings)
+        )
+
+    STORAGES["default"]["OPTIONS"] = {
+        "endpoint_url": os.getenv("MINIO_ENDPOINT_URL"),
+        "access_key": os.getenv("MINIO_ACCESS_KEY"),
+        "secret_key": os.getenv("MINIO_SECRET_KEY"),
+        "bucket_name": os.getenv("MINIO_BUCKET_NAME"),
+        "region_name": os.getenv("MINIO_REGION", "us-east-1"),
+        "default_acl": None,
+        "querystring_auth": True,
+        "file_overwrite": False,
+        "signature_version": "s3v4",
+        "addressing_style": "path",
+    }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": ("rest_framework_simplejwt.authentication.JWTAuthentication",),

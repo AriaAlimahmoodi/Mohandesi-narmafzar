@@ -16,3 +16,6 @@ qdrant-client>=1.15,<2
 django-redis>=5.4,<7
 
 gunicorn>=23,<24
+
+django-storages[s3]==1.14.6
+boto3==1.44.19
