@@ -158,7 +158,7 @@ def extract_epub_text(file_path):
         raise OCRProcessingError("The EPUB archive could not be safely read.") from exc
 
 
-def extract_pdf_text(file_path, language="fas+eng", dpi=200):
+def extract_pdf_text(file_path, language="fas+eng", dpi=250):
     file_path = Path(file_path)
 
     if not file_path.exists() or not file_path.is_file():
